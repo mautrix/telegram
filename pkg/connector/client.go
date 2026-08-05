@@ -149,6 +149,14 @@ type TelegramClient struct {
 	syncChatsLock      sync.Mutex
 	isNewLogin         bool
 
+	// dialogListsLock protects the pinned and archived dialog lists in the metadata and
+	// dialogSyncChanges. It must not be held while queueing remote events.
+	dialogListsLock sync.Mutex
+	// dialogSyncChanges has the dialogs whose pin or folder changed during a chat
+	// sync, as the dialog lists it fetched are outdated for them. It's nil when no
+	// chat sync is running.
+	dialogSyncChanges map[networkid.PortalID]struct{}
+
 	prevReactionPoll     map[networkid.PortalKey]time.Time
 	prevReactionPollLock sync.Mutex
 

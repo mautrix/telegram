@@ -20,6 +20,7 @@ package connector
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
@@ -61,6 +62,15 @@ func (tc *TelegramClient) syncChats(ctx context.Context, takeoutID int64, onLogi
 		log.Debug().Msg("Acquired chat sync lock after waiting")
 	}
 	defer tc.syncChatsLock.Unlock()
+
+	tc.dialogListsLock.Lock()
+	tc.dialogSyncChanges = map[networkid.PortalID]struct{}{}
+	tc.dialogListsLock.Unlock()
+	defer func() {
+		tc.dialogListsLock.Lock()
+		tc.dialogSyncChanges = nil
+		tc.dialogListsLock.Unlock()
+	}()
 
 	if restart {
 		tc.metadata.DialogSyncCount = 0
@@ -122,7 +132,7 @@ func (tc *TelegramClient) syncChats(ctx context.Context, takeoutID int64, onLogi
 
 		if isFirst {
 			// This is the first fetch of dialogs, reset the pinned dialogs based on the list.
-			if err = tc.resetPinnedDialogs(ctx, dialogs.GetDialogs()); err != nil {
+			if err = tc.recordDialogs(ctx, dialogs.GetDialogs(), true); err != nil {
 				return fmt.Errorf("failed to save pinned dialogs: %w", err)
 			}
 		}
@@ -293,15 +303,46 @@ func subtractLimit(limit, count int) int {
 	return limit
 }
 
-func (tc *TelegramClient) resetPinnedDialogs(ctx context.Context, dialogs []tg.DialogClass) error {
-	tc.metadata.PinnedDialogs = nil
-	for _, dialog := range dialogs {
-		if dialog.GetPinned() {
-			portalKey := tc.dialogToPortalKey(dialog)
-			tc.metadata.PinnedDialogs = append(tc.metadata.PinnedDialogs, portalKey.ID)
+// recordDialogs records the pin and folder state of the dialogs in a fetched dialog list.
+// If resetPins is set, the list starts with all pinned dialogs, so other pins are cleared.
+// Dialogs that changed after the list was fetched keep their newer state.
+func (tc *TelegramClient) recordDialogs(ctx context.Context, dialogs []tg.DialogClass, resetPins bool) error {
+	return tc.updateDialogLists(ctx, func(meta *UserLoginMetadata) (changed bool) {
+		if resetPins {
+			meta.PinnedDialogs = slices.DeleteFunc(slices.Clone(meta.PinnedDialogs), func(portalID networkid.PortalID) bool {
+				return !tc.changedDuringSync(portalID)
+			})
+			changed = true
 		}
+		for _, dialog := range dialogs {
+			switch typedDialog := dialog.(type) {
+			case *tg.Dialog:
+				if portalID := tc.dialogToPortalKey(dialog).ID; !tc.changedDuringSync(portalID) {
+					folderID, _ := typedDialog.GetFolderID()
+					changed = meta.setDialogState(portalID, typedDialog.GetPinned(), folderID) || changed
+				}
+			case *tg.DialogCommunity:
+				// Community dialogs have no folder, so only their pin is recorded.
+				if portalID := tc.dialogToPortalKey(dialog).ID; !tc.changedDuringSync(portalID) {
+					var pinChanged bool
+					meta.PinnedDialogs, pinChanged = setContains(meta.PinnedDialogs, portalID, typedDialog.GetPinned())
+					changed = pinChanged || changed
+				}
+			case *tg.DialogFolder:
+				// This is the archive folder entry, its peer is just the latest archived chat.
+			}
+		}
+		return
+	})
+}
+
+// withCurrentTag makes a sync event get the room tag from the pinned and archived dialog
+// lists when it's handled, as an update may have changed it after the dialogs were fetched.
+func (tc *TelegramClient) withCurrentTag(info *bridgev2.ChatInfo) func(context.Context, *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+	return func(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+		info.UserLocal.Tag = tc.roomTag(portal.ID)
+		return info, nil
 	}
-	return tc.userLogin.Save(ctx)
 }
 
 func (tc *TelegramClient) handleDialogs(
@@ -318,6 +359,9 @@ func (tc *TelegramClient) handleDialogs(
 	messages := map[networkid.MessageID]tg.MessageClass{}
 	for _, message := range meta.GetMessages() {
 		messages[ids.GetMessageIDFromMessage(message)] = message
+	}
+	if err := tc.recordDialogs(ctx, dialogList, false); err != nil {
+		return fmt.Errorf("failed to save dialog states: %w", err)
 	}
 
 	for i, d := range dialogList {
@@ -489,7 +533,7 @@ func (tc *TelegramClient) syncNormalDialog(
 	tc.fillUserLocalMeta(ctx, chatInfo, dialog, notifyScopeForPeer(dialog.Peer, broadcast))
 
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
-		ChatInfo: chatInfo,
+		GetChatInfoFunc: tc.withCurrentTag(chatInfo),
 		EventMeta: simplevent.EventMeta{
 			Type: bridgev2.RemoteEventChatResync,
 			LogContext: func(c zerolog.Context) zerolog.Context {
@@ -718,7 +762,7 @@ func (tc *TelegramClient) syncCommunityDialog(ctx context.Context, dialog *tg.Di
 	tc.fillUserLocalMeta(ctx, chatInfo, dialog, &tg.InputNotifyChats{})
 
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
-		ChatInfo: chatInfo,
+		GetChatInfoFunc: tc.withCurrentTag(chatInfo),
 		EventMeta: simplevent.EventMeta{
 			Type: bridgev2.RemoteEventChatResync,
 			LogContext: func(c zerolog.Context) zerolog.Context {

@@ -399,7 +399,6 @@ func (tc *TelegramClient) fillTopicMembers(ctx context.Context, channelID int64,
 
 type userLocalDialog interface {
 	GetNotifySettings() tg.PeerNotifySettings
-	GetPinned() bool
 }
 
 var (
@@ -470,12 +469,11 @@ func (tc *TelegramClient) getForumMutedUntil(ctx context.Context, channelID int6
 	return &up.MutedUntil
 }
 
+// fillUserLocalMeta fills the mute state of a dialog. The room tag is filled by the
+// callers from the pinned and archived dialog lists, which the dialog has been recorded in.
 func (tc *TelegramClient) fillUserLocalMeta(ctx context.Context, info *bridgev2.ChatInfo, dialog userLocalDialog, scope tg.InputNotifyPeerClass) {
 	info.UserLocal = &bridgev2.UserLocalPortalInfo{
 		MutedUntil: tc.getMutedUntil(ctx, scope, dialog.GetNotifySettings(), nil),
-	}
-	if dialog.GetPinned() {
-		info.UserLocal.Tag = ptr.Ptr(event.RoomTagFavourite)
 	}
 }
 
@@ -483,6 +481,7 @@ type realFullChat interface {
 	GetAvailableReactions() (value tg.ChatReactionsClass, ok bool)
 	GetTTLPeriod() (value int, ok bool)
 	GetNotifySettings() tg.PeerNotifySettings
+	GetFolderID() (value int, ok bool)
 }
 
 var (
@@ -705,6 +704,11 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 		} else if portal.MXID == "" && !tc.metadata.IsBot {
 			if inputPeer, _, err := tc.inputPeerForPortalID(ctx, portal.ID); err != nil {
 				zerolog.Ctx(ctx).Err(err).Msg("Failed to get input peer to get notification settings")
+			} else if dialog := tc.getAndRecordDialog(ctx, portal.ID, inputPeer); dialog != nil {
+				// The dialog also has the folder, so chats that Telegram archived right away
+				// (e.g. new chats from non-contacts) get low priority when the room is created.
+				tc.fillUserLocalMeta(ctx, info, dialog, &tg.InputNotifyUsers{})
+				info.UserLocal.Tag = tc.roomTag(portal.ID)
 			} else if settings, err := tc.client.API().AccountGetNotifySettings(ctx, &tg.InputNotifyPeer{Peer: inputPeer}); err != nil {
 				zerolog.Ctx(ctx).Err(err).Msg("Failed to get notification settings")
 			} else {
@@ -722,7 +726,11 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 			return nil, err
 		}
 		info, _, err := tc.wrapFullChatInfo(ctx, portal.ID, fullChat)
-		return info, err
+		if err != nil {
+			return nil, err
+		}
+		tc.fillFullChatTag(ctx, portal.ID, fullChat, info)
+		return info, nil
 	case ids.PeerTypeChannel:
 		accessHash, err := tc.ScopedStore.GetAccessHash(ctx, ids.PeerTypeChannel, id)
 		if err != nil {
@@ -770,9 +778,56 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
 		}
+		if topicID == 0 {
+			// Forum spaces (topic -1) aren't dialogs of their own, so they don't get tags.
+			tc.fillFullChatTag(ctx, portal.ID, fullChat, info)
+		}
 		return info, nil
 	default:
 		return nil, fmt.Errorf("unsupported peer type %s", peerType)
+	}
+}
+
+// getAndRecordDialog fetches the dialog of a chat and records its pin and folder state.
+// It returns nil if the dialog couldn't be fetched or if Telegram has no dialog for the chat.
+func (tc *TelegramClient) getAndRecordDialog(ctx context.Context, portalID networkid.PortalID, inputPeer tg.InputPeerClass) *tg.Dialog {
+	log := zerolog.Ctx(ctx)
+	dialog, err := tc.getPeerDialog(ctx, inputPeer)
+	if err != nil {
+		log.Err(err).Msg("Failed to get dialog, falling back to only getting notification settings")
+		return nil
+	} else if dialog == nil {
+		return nil
+	}
+	folderID, _ := dialog.GetFolderID()
+	err = tc.updateDialogLists(ctx, func(meta *UserLoginMetadata) bool {
+		tc.noteDialogChange(portalID)
+		return meta.setDialogState(portalID, dialog.GetPinned(), folderID)
+	})
+	if err != nil {
+		log.Err(err).Msg("Failed to save dialog state")
+	}
+	return dialog
+}
+
+// fillFullChatTag records whether a group or channel is archived, based on the folder in
+// its full info, and fills the room tag. The full info doesn't say whether the chat is
+// pinned, so the pin comes from the pinned dialog list.
+func (tc *TelegramClient) fillFullChatTag(ctx context.Context, portalID networkid.PortalID, fullChat *tg.MessagesChatFull, info *bridgev2.ChatInfo) {
+	rfc, ok := fullChat.FullChat.(realFullChat)
+	if !ok || tc.metadata.IsBot {
+		return
+	}
+	folderID, _ := rfc.GetFolderID()
+	err := tc.updateDialogLists(ctx, func(meta *UserLoginMetadata) bool {
+		tc.noteDialogChange(portalID)
+		return meta.setDialogArchived(portalID, folderID == telegramArchiveFolderID)
+	})
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to save dialog folder")
+	}
+	if info.UserLocal != nil {
+		info.UserLocal.Tag = tc.roomTag(portalID)
 	}
 }
 

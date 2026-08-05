@@ -30,7 +30,6 @@ import (
 	"go.mau.fi/util/exfmt"
 	"go.mau.fi/util/exmaps"
 	"go.mau.fi/util/jsontime"
-	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -576,6 +575,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 			Msg("MessageActionChatMigrateTo")
 		newPortalKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, action.ChannelID, 0)
 		tc.chatMigrateSender.Set(action.ChannelID, sender)
+		tc.moveMigratedDialog(ctx, eventMeta.PortalKey, newPortalKey)
 		if err := tc.migrateChat(ctx, eventMeta.PortalKey, newPortalKey); err != nil {
 			log.Err(err).Msg("Failed to migrate chat to channel")
 			return err
@@ -584,6 +584,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 
 	case *tg.MessageActionChannelMigrateFrom:
 		oldPortalKey := tc.makePortalKeyFromID(ids.PeerTypeChat, action.ChatID, 0)
+		tc.moveMigratedDialog(ctx, oldPortalKey, eventMeta.PortalKey)
 		if err := tc.migrateChat(ctx, oldPortalKey, eventMeta.PortalKey); err != nil {
 			return err
 		}
@@ -695,6 +696,20 @@ func withGiftMessage(body string, message tg.TextWithEntities) string {
 		return body
 	}
 	return body + "\n\n" + message.Text
+}
+
+// moveMigratedDialog moves the pin and folder state of a group that was just migrated to
+// a supergroup, so the new room gets the same tag. It's only done for the live migration
+// updates: the old dialog of a group migrated earlier may be outdated.
+func (tc *TelegramClient) moveMigratedDialog(ctx context.Context, oldPortalKey, newPortalKey networkid.PortalKey) {
+	err := tc.updateDialogLists(ctx, func(meta *UserLoginMetadata) bool {
+		tc.noteDialogChange(oldPortalKey.ID)
+		tc.noteDialogChange(newPortalKey.ID)
+		return meta.moveDialog(oldPortalKey.ID, newPortalKey.ID)
+	})
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to move dialog state to migrated chat")
+	}
 }
 
 func (tc *TelegramClient) migrateChat(ctx context.Context, oldPortalKey, newPortalKey networkid.PortalKey) error {
@@ -1116,6 +1131,8 @@ func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.Up
 		return tc.onNotifySettings(ctx, e, update)
 	case *tg.UpdatePinnedDialogs:
 		return tc.onPinnedDialogs(ctx, e, update)
+	case *tg.UpdateFolderPeers:
+		return tc.onFolderPeers(ctx, update)
 	case *tg.UpdateChatDefaultBannedRights:
 		return tc.onChatDefaultBannedRights(ctx, e, update)
 	case *tg.UpdatePeerBlocked:
@@ -1475,7 +1492,22 @@ func (tc *TelegramClient) syncChannelReadState(ctx context.Context, channelID in
 	if err != nil {
 		return err
 	}
+	dialog, err := tc.getPeerDialog(ctx, peer)
+	if err != nil || dialog == nil {
+		return err
+	}
+	readUpTo := dialog.ReadInboxMaxID
+	if dialog.UnreadCount == 0 && !dialog.UnreadMark {
+		readUpTo = dialog.TopMessage
+	}
+	return tc.onOwnReadReceipt(portalKey, readUpTo)
+}
+
+// getPeerDialog fetches the dialog of a single peer, which includes its read, pin, folder
+// and notification state. It returns nil if Telegram has no dialog for the peer.
+func (tc *TelegramClient) getPeerDialog(ctx context.Context, peer tg.InputPeerClass) (*tg.Dialog, error) {
 	var dialogs *tg.MessagesPeerDialogs
+	var err error
 	retry := true
 	for attempts := 0; retry && attempts < 5; attempts++ {
 		dialogs, err = APICallWithUpdates(ctx, tc, func() (*tg.MessagesPeerDialogs, error) {
@@ -1484,18 +1516,14 @@ func (tc *TelegramClient) syncChannelReadState(ctx context.Context, channelID in
 		retry, err = tgerr.FloodWait(ctx, err, tgerr.FloodWaitWithMaxDuration(5*time.Second))
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, d := range dialogs.Dialogs {
 		if dialog, ok := d.(*tg.Dialog); ok {
-			readUpTo := dialog.ReadInboxMaxID
-			if dialog.UnreadCount == 0 && !dialog.UnreadMark {
-				readUpTo = dialog.TopMessage
-			}
-			return tc.onOwnReadReceipt(portalKey, readUpTo)
+			return dialog, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (tc *TelegramClient) inputPeerForPortalID(ctx context.Context, portalID networkid.PortalID) (tg.InputPeerClass, int, error) {
@@ -1745,78 +1773,165 @@ func (tc *TelegramClient) queueMutedUntil(portalKey networkid.PortalKey, mutedUn
 	return resultToError(res)
 }
 
+func (tc *TelegramClient) onFolderPeers(ctx context.Context, update *tg.UpdateFolderPeers) error {
+	portalKeys := make([]networkid.PortalKey, len(update.FolderPeers))
+	for i, folderPeer := range update.FolderPeers {
+		portalKeys[i] = tc.makePortalKeyFromPeer(folderPeer.Peer, 0)
+	}
+	// Remember the folder in the metadata so that a later updatePinnedDialogs for a chat
+	// that Telegram unpinned when archiving it doesn't clear the low priority tag.
+	err := tc.updateDialogLists(ctx, func(meta *UserLoginMetadata) (changed bool) {
+		for i, folderPeer := range update.FolderPeers {
+			tc.noteDialogChange(portalKeys[i].ID)
+			// Telegram unpins dialogs that are moved between folders.
+			changed = meta.setDialogState(portalKeys[i].ID, false, folderPeer.FolderID) || changed
+		}
+		return
+	})
+	if err != nil {
+		return err
+	}
+	for _, portalKey := range portalKeys {
+		if err = tc.queueTagSync(ctx, portalKey, "updateFolderPeers"); err != nil {
+			zerolog.Ctx(ctx).Err(err).Stringer("portal_key", portalKey).Msg("Failed to queue tag sync")
+		}
+	}
+	return nil
+}
+
+// updateDialogLists changes the pinned and archived dialog lists and saves the metadata
+// if fn reports a change.
+func (tc *TelegramClient) updateDialogLists(ctx context.Context, fn func(meta *UserLoginMetadata) bool) error {
+	tc.dialogListsLock.Lock()
+	defer tc.dialogListsLock.Unlock()
+	if !fn(tc.metadata) {
+		return nil
+	}
+	return tc.userLogin.Save(ctx)
+}
+
+// noteDialogChange marks a dialog's pin or folder as changed during a running chat sync.
+// It must be called with dialogListsLock held.
+func (tc *TelegramClient) noteDialogChange(portalID networkid.PortalID) {
+	if tc.dialogSyncChanges != nil {
+		tc.dialogSyncChanges[portalID] = struct{}{}
+	}
+}
+
+// changedDuringSync returns whether a dialog's pin or folder changed during the running
+// chat sync. It must be called with dialogListsLock held.
+func (tc *TelegramClient) changedDuringSync(portalID networkid.PortalID) bool {
+	_, ok := tc.dialogSyncChanges[portalID]
+	return ok
+}
+
+// roomTag returns the room tag of a dialog from the pinned and archived dialog lists.
+// If the tag isn't in only_bridge_tags, no tag is returned, so that bridgev2 still
+// removes the other bridged tag (e.g. m.favourite of a pinned chat that was archived).
+func (tc *TelegramClient) roomTag(portalID networkid.PortalID) *event.RoomTag {
+	tc.dialogListsLock.Lock()
+	tag := tc.metadata.getDialogTag(portalID)
+	tc.dialogListsLock.Unlock()
+	if !slices.Contains(tc.main.Bridge.Config.OnlyBridgeTags, tag) {
+		tag = ""
+	}
+	return &tag
+}
+
+// dialogState returns whether a dialog is pinned in the main folder and whether it's archived.
+func (tc *TelegramClient) dialogState(portalID networkid.PortalID) (pinned, archived bool) {
+	tc.dialogListsLock.Lock()
+	defer tc.dialogListsLock.Unlock()
+	return slices.Contains(tc.metadata.PinnedDialogs, portalID), slices.Contains(tc.metadata.ArchivedDialogs, portalID)
+}
+
+// queueTagSync queues an update of a room's tag from the pinned and archived dialog lists.
+// Chats without a portal are skipped, so that no portal is created for them. Portals
+// without a room still get the event, as their room may be being created, and bridgev2
+// drops it otherwise.
+func (tc *TelegramClient) queueTagSync(ctx context.Context, portalKey networkid.PortalKey, tgEvent string) error {
+	if portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey); err != nil {
+		return fmt.Errorf("failed to get portal: %w", err)
+	} else if portal == nil {
+		return nil
+	}
+	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &dialogTagSync{
+		tc: tc,
+		EventMeta: simplevent.EventMeta{
+			Type:      bridgev2.RemoteEventChatInfoChange,
+			PortalKey: portalKey,
+			LogContext: func(c zerolog.Context) zerolog.Context {
+				return c.Str("tg_event", tgEvent)
+			},
+		},
+	})
+	return resultToError(res)
+}
+
+// dialogTagSync gets the tag when the event is handled rather than when it's queued,
+// so events queued by the update handlers and the chat sync in a different order than
+// the changes happened can't leave an outdated tag.
+type dialogTagSync struct {
+	simplevent.EventMeta
+	tc *TelegramClient
+}
+
+var _ bridgev2.RemoteChatInfoChange = (*dialogTagSync)(nil)
+
+func (evt *dialogTagSync) GetChatInfoChange(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfoChange, error) {
+	tag := evt.tc.roomTag(portal.ID)
+	zerolog.Ctx(ctx).Debug().Stringer("tag", *tag).Msg("Syncing room tag")
+	return &bridgev2.ChatInfoChange{
+		ChatInfo: &bridgev2.ChatInfo{
+			UserLocal: &bridgev2.UserLocalPortalInfo{Tag: tag},
+		},
+	}, nil
+}
+
 func (tc *TelegramClient) onPinnedDialogs(ctx context.Context, e tg.Entities, msg *tg.UpdatePinnedDialogs) error {
 	if _, hasOrder := msg.GetOrder(); msg.FolderID != 0 || !hasOrder {
 		return nil
 	}
-	needsUnpinning := map[networkid.PortalKey]struct{}{}
-	for _, portalID := range tc.metadata.PinnedDialogs {
-		pt, id, _, err := ids.ParsePortalID(portalID)
-		if err != nil {
-			return err
-		}
-		needsUnpinning[tc.makePortalKeyFromID(pt, id, 0)] = struct{}{}
-	}
-	tc.metadata.PinnedDialogs = nil
-
+	var pinned []networkid.PortalKey
 	for _, d := range msg.Order {
-		dialog, ok := d.(*tg.DialogPeer)
-		if !ok {
-			continue
-		}
-		portalKey := tc.makePortalKeyFromPeer(dialog.Peer, 0)
-		delete(needsUnpinning, portalKey)
-		tc.metadata.PinnedDialogs = append(tc.metadata.PinnedDialogs, portalKey.ID)
-
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
-			ChatInfoChange: &bridgev2.ChatInfoChange{
-				ChatInfo: &bridgev2.ChatInfo{
-					UserLocal: &bridgev2.UserLocalPortalInfo{
-						Tag: ptr.Ptr(event.RoomTagFavourite),
-					},
-				},
-			},
-			EventMeta: simplevent.EventMeta{
-				Type:      bridgev2.RemoteEventChatInfoChange,
-				PortalKey: portalKey,
-				LogContext: func(c zerolog.Context) zerolog.Context {
-					return c.
-						Str("tg_event", "updatePinnedDialogs").
-						Bool("pinned", true)
-				},
-			},
-		})
-		if err := resultToError(res); err != nil {
-			return err
+		if dialog, ok := d.(*tg.DialogPeer); ok {
+			pinned = append(pinned, tc.makePortalKeyFromPeer(dialog.Peer, 0))
 		}
 	}
-
-	var empty event.RoomTag
-	for portalKey := range needsUnpinning {
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
-			ChatInfoChange: &bridgev2.ChatInfoChange{
-				ChatInfo: &bridgev2.ChatInfo{
-					UserLocal: &bridgev2.UserLocalPortalInfo{
-						Tag: &empty,
-					},
-				},
-			},
-			EventMeta: simplevent.EventMeta{
-				Type:      bridgev2.RemoteEventChatInfoChange,
-				PortalKey: portalKey,
-				LogContext: func(c zerolog.Context) zerolog.Context {
-					return c.
-						Str("tg_event", "updatePinnedDialogs").
-						Bool("pinned", false)
-				},
-			},
-		})
-		if err := resultToError(res); err != nil {
-			return err
+	var unpinned []networkid.PortalKey
+	var parseErr error
+	err := tc.updateDialogLists(ctx, func(meta *UserLoginMetadata) bool {
+		for _, portalID := range meta.PinnedDialogs {
+			pt, id, _, err := ids.ParsePortalID(portalID)
+			if err != nil {
+				parseErr = err
+				return false
+			}
+			if portalKey := tc.makePortalKeyFromID(pt, id, 0); !slices.Contains(pinned, portalKey) {
+				unpinned = append(unpinned, portalKey)
+			}
+		}
+		meta.PinnedDialogs = nil
+		for _, portalKey := range pinned {
+			meta.setDialogState(portalKey.ID, true, 0)
+		}
+		for _, portalKey := range slices.Concat(pinned, unpinned) {
+			tc.noteDialogChange(portalKey.ID)
+		}
+		return true
+	})
+	if parseErr != nil {
+		return parseErr
+	} else if err != nil {
+		return err
+	}
+	// Archived chats are unpinned by Telegram, but stay low priority instead of losing their tag.
+	for _, portalKey := range slices.Concat(pinned, unpinned) {
+		if err = tc.queueTagSync(ctx, portalKey, "updatePinnedDialogs"); err != nil {
+			zerolog.Ctx(ctx).Err(err).Stringer("portal_key", portalKey).Msg("Failed to queue tag sync")
 		}
 	}
-
-	return tc.userLogin.Save(ctx)
+	return nil
 }
 
 func (tc *TelegramClient) onChatDefaultBannedRights(ctx context.Context, entities tg.Entities, update *tg.UpdateChatDefaultBannedRights) error {

@@ -33,7 +33,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,7 +45,6 @@ import (
 	"go.mau.fi/util/jsontime"
 	"go.mau.fi/util/variationselector"
 	"go.mau.fi/webp"
-	"golang.org/x/exp/maps"
 	_ "golang.org/x/image/webp"
 	"golang.org/x/net/html"
 	"maunium.net/go/mautrix"
@@ -1442,11 +1440,55 @@ func (tc *TelegramClient) HandleRoomTag(ctx context.Context, msg *bridgev2.Matri
 		return fmt.Errorf("topics can't be pinned for yourself")
 	}
 
+	favouriteTag, favourite := msg.Content.Tags[event.RoomTagFavourite]
+	if topicID == ids.TopicIDSpaceRoom {
+		// Forum spaces aren't dialogs of their own, so the forum is just pinned.
+		_, err = tc.client.API().MessagesToggleDialogPin(ctx, &tg.MessagesToggleDialogPinRequest{
+			Pinned: favourite,
+			Peer:   &tg.InputDialogPeer{Peer: inputPeer},
+		})
+		return err
+	} else if msg.PrevContent != nil {
+		if _, prevFavourite := msg.PrevContent.Tags[event.RoomTagFavourite]; prevFavourite == favourite {
+			// Only other tags changed.
+			return nil
+		}
+	}
+	_, lowPriority := msg.Content.Tags[event.RoomTagLowPriority]
+	pinned, archived := tc.dialogState(msg.Portal.ID)
+	if archived || favourite == pinned || favouriteTag.MauDoublePuppetSource != "" || (favourite && lowPriority) {
+		// Archived chats are low priority rather than favourites, even when pinned inside
+		// the archive, so tags must not change their pin. The bridge's own tag changes
+		// also come back: they mostly match the pin already (e.g. m.lowpriority removed
+		// when a chat is unarchived), an m.favourite added by the bridge is marked, and
+		// when the bridge swaps the tags, m.lowpriority is added before m.favourite is
+		// removed, so both tags means a swap is in progress.
+		return nil
+	}
 	_, err = tc.client.API().MessagesToggleDialogPin(ctx, &tg.MessagesToggleDialogPinRequest{
-		Pinned: slices.Contains(maps.Keys(msg.Content.Tags), event.RoomTagFavourite),
+		Pinned: favourite,
 		Peer:   &tg.InputDialogPeer{Peer: inputPeer},
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	// Record the new pin, and store the room's tag as bridged, so that a later sync doesn't
+	// change it again or remove tags set in Matrix along with it (e.g. m.lowpriority).
+	// The pin did change, so failing to save that is only logged.
+	log := zerolog.Ctx(ctx)
+	err = tc.updateDialogLists(ctx, func(meta *UserLoginMetadata) bool {
+		tc.noteDialogChange(msg.Portal.ID)
+		return meta.setDialogState(msg.Portal.ID, favourite, 0)
+	})
+	if err != nil {
+		log.Err(err).Msg("Failed to save pinned dialogs")
+	}
+	userPortal := database.UserPortalFor(tc.userLogin.UserLogin, msg.Portal.PortalKey)
+	userPortal.Tag = tc.roomTag(msg.Portal.ID)
+	if err = tc.main.Bridge.DB.UserPortal.Put(ctx, userPortal); err != nil {
+		log.Err(err).Msg("Failed to save room tag")
+	}
+	return nil
 }
 
 func deleteAllHistory(ctx context.Context, deleteHistory func() (*tg.MessagesAffectedHistory, error)) error {

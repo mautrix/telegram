@@ -19,6 +19,7 @@ package connector
 import (
 	"context"
 	"maps"
+	"slices"
 	"sync"
 
 	"go.mau.fi/util/exsync"
@@ -138,9 +139,78 @@ type UserLoginMetadata struct {
 	DialogSyncOffsetID   int                `json:"dialog_sync_offset_id,omitempty"`
 	DialogSyncOffsetDate int                `json:"dialog_sync_offset_date,omitempty"`
 
-	PinnedDialogs []networkid.PortalID `json:"pinned_dialogs,omitempty"`
+	PinnedDialogs   []networkid.PortalID `json:"pinned_dialogs,omitempty"`
+	ArchivedDialogs []networkid.PortalID `json:"archived_dialogs,omitempty"`
 
 	PushEncryptionKey []byte `json:"push_encryption_key,omitempty"`
+}
+
+const telegramArchiveFolderID = 1
+
+// getDialogTag returns the room tag that a dialog should have based on the
+// pinned and archived dialog lists stored in the metadata. Archived dialogs are
+// low priority, even if they're pinned inside the archive folder.
+func (u *UserLoginMetadata) getDialogTag(portalID networkid.PortalID) event.RoomTag {
+	switch {
+	case slices.Contains(u.ArchivedDialogs, portalID):
+		return event.RoomTagLowPriority
+	case slices.Contains(u.PinnedDialogs, portalID):
+		return event.RoomTagFavourite
+	default:
+		return ""
+	}
+}
+
+// setDialogState records the pin and folder state of a dialog. Only pins in the
+// main folder are tracked, as pins inside the archive aren't favourites. It
+// returns true if the metadata was changed.
+//
+// The lists are replaced rather than changed in place. Metadata saves elsewhere
+// don't hold dialogListsLock, and this way they at least never see elements of a
+// list being moved around.
+func (u *UserLoginMetadata) setDialogState(portalID networkid.PortalID, pinned bool, folderID int) (changed bool) {
+	u.PinnedDialogs, changed = setContains(u.PinnedDialogs, portalID, pinned && folderID == 0)
+	var archivedChanged bool
+	u.ArchivedDialogs, archivedChanged = setContains(u.ArchivedDialogs, portalID, folderID == telegramArchiveFolderID)
+	return changed || archivedChanged
+}
+
+// setDialogArchived records whether a dialog is archived when its pin state isn't
+// known. Pins inside the archive aren't tracked, so archiving removes the pin.
+func (u *UserLoginMetadata) setDialogArchived(portalID networkid.PortalID, archived bool) (changed bool) {
+	if archived {
+		return u.setDialogState(portalID, false, telegramArchiveFolderID)
+	}
+	u.ArchivedDialogs, changed = setContains(u.ArchivedDialogs, portalID, false)
+	return changed
+}
+
+// moveDialog moves the pin and folder state of a dialog to a new ID, e.g. when a group
+// is migrated to a supergroup.
+func (u *UserLoginMetadata) moveDialog(from, to networkid.PortalID) (changed bool) {
+	move := func(list []networkid.PortalID) []networkid.PortalID {
+		if !slices.Contains(list, from) {
+			return list
+		}
+		changed = true
+		list, _ = setContains(list, from, false)
+		list, _ = setContains(list, to, true)
+		return list
+	}
+	u.PinnedDialogs = move(u.PinnedDialogs)
+	u.ArchivedDialogs = move(u.ArchivedDialogs)
+	return changed
+}
+
+func setContains(list []networkid.PortalID, portalID networkid.PortalID, contains bool) ([]networkid.PortalID, bool) {
+	if contains == slices.Contains(list, portalID) {
+		return list, false
+	} else if contains {
+		return append(slices.Clone(list), portalID), true
+	}
+	return slices.DeleteFunc(slices.Clone(list), func(id networkid.PortalID) bool {
+		return id == portalID
+	}), true
 }
 
 func (u *UserLoginMetadata) ResetOnLogout() {
@@ -151,6 +221,7 @@ func (u *UserLoginMetadata) ResetOnLogout() {
 	u.DialogSyncCount = 0
 	u.DialogSyncOffsetID = 0
 	u.DialogSyncOffsetDate = 0
+	u.ArchivedDialogs = nil
 	u.PushEncryptionKey = nil
 }
 
