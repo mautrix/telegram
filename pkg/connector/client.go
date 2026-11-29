@@ -109,6 +109,7 @@ type TelegramClient struct {
 	availableReactionsHash    int
 	availableReactionsFetched time.Time
 	availableReactionsFailed  atomic.Int64
+	availableReactionsReset   atomic.Int64
 	availableReactionsList    []string
 	isPremiumCache            atomic.Bool
 	reactionCapsStale         atomic.Bool
@@ -599,6 +600,7 @@ func (tc *TelegramClient) runInBackground(ctx context.Context) {
 	log := zerolog.Ctx(ctx)
 	err := tc.client.Run(ctx, func(ctx context.Context) error {
 		tc.clientInitialized.Set()
+		tc.availableReactionsReset.Store(time.Now().UnixNano())
 		tc.availableReactionsFailed.Store(0)
 		if tc.reactionCapsStale.CompareAndSwap(true, false) {
 			go tc.resendCapabilities(ctx)
