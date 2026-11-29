@@ -1022,7 +1022,7 @@ func (tc *TelegramClient) PreHandleMatrixReaction(ctx context.Context, msg *brid
 			log.Debug().Msg("Using custom emoji reaction")
 			emojiID = ids.MakeEmojiIDFromDocumentID(documentID)
 		}
-	} else if availableReactions, err := tc.getAvailableReactions(ctx); err != nil {
+	} else if availableReactions, err := tc.getAvailableReactions(ctx); err != nil && availableReactions == nil {
 		return resp, tc.humaniseSendError(fmt.Errorf("failed to get available reactions: %w", err))
 	} else if _, ok := availableReactions[keyNoVariation]; ok {
 		log.Debug().Msg("Not using custom emoji reaction since the emoji is available")

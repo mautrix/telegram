@@ -1640,6 +1640,8 @@ func (tc *TelegramClient) getAvailableReactionsForCapability(ctx context.Context
 	return tc.availableReactionsList, tc.isPremiumCache.Load()
 }
 
+var errAvailableReactionsBackoff = errors.New("available reactions fetch failed recently")
+
 func (tc *TelegramClient) getAvailableReactions(ctx context.Context) (exmaps.Set[string], error) {
 	if tc.metadata.IsBot {
 		return nil, nil
@@ -1651,17 +1653,14 @@ func (tc *TelegramClient) getAvailableReactions(ctx context.Context) (exmaps.Set
 	tc.availableReactionsLock.Lock()
 	defer tc.availableReactionsLock.Unlock()
 	if tc.availableReactions == nil || time.Since(tc.availableReactionsFetched) > 12*time.Hour {
-		if time.Since(tc.availableReactionsFailed) < time.Minute {
-			if tc.availableReactions != nil {
-				return tc.availableReactions, nil
-			}
-			return nil, errors.New("available reactions fetch failed recently")
+		if failed := tc.availableReactionsFailed.Load(); failed != 0 && time.Since(time.Unix(0, failed)) < time.Minute {
+			return tc.availableReactions, errAvailableReactionsBackoff
 		}
 		reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		cfg, err := tc.client.API().MessagesGetAvailableReactions(reqCtx, tc.availableReactionsHash)
 		cancel()
 		if err != nil {
-			tc.availableReactionsFailed = time.Now()
+			tc.availableReactionsFailed.Store(time.Now().UnixNano())
 			return nil, err
 		}
 		tc.availableReactionsFetched = time.Now()
