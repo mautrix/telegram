@@ -108,6 +108,7 @@ type TelegramClient struct {
 	availableReactions        exmaps.Set[string]
 	availableReactionsHash    int
 	availableReactionsFetched time.Time
+	availableReactionsFailed  time.Time
 	availableReactionsList    []string
 	isPremiumCache            atomic.Bool
 	reactionCapsStale         atomic.Bool

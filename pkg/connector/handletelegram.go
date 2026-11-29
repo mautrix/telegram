@@ -1651,10 +1651,17 @@ func (tc *TelegramClient) getAvailableReactions(ctx context.Context) (exmaps.Set
 	tc.availableReactionsLock.Lock()
 	defer tc.availableReactionsLock.Unlock()
 	if tc.availableReactions == nil || time.Since(tc.availableReactionsFetched) > 12*time.Hour {
+		if time.Since(tc.availableReactionsFailed) < time.Minute {
+			if tc.availableReactions != nil {
+				return tc.availableReactions, nil
+			}
+			return nil, errors.New("available reactions fetch failed recently")
+		}
 		reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		cfg, err := tc.client.API().MessagesGetAvailableReactions(reqCtx, tc.availableReactionsHash)
 		cancel()
 		if err != nil {
+			tc.availableReactionsFailed = time.Now()
 			return nil, err
 		}
 		tc.availableReactionsFetched = time.Now()
