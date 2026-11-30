@@ -64,7 +64,7 @@ func (tc *TelegramClient) selfLeaveChat(ctx context.Context, portalKey networkid
 	}
 	if peerType == ids.PeerTypeChannel {
 		tc.updatesManager.RemoveChannel(id, reason)
-		topics, err := tc.main.Store.Topic.GetAll(ctx, id)
+		topics, err := tc.main.Store.Topic.GetAll(context.WithoutCancel(ctx), id)
 		if err != nil {
 			return err
 		}
@@ -171,6 +171,10 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 		log.Debug().Msg("Update was for a left channel. Leaving the channel.")
 		return tc.selfLeaveChat(ctx, portalKey, fmt.Errorf("channel has left=true after UpdateChannel"))
 	}
+	existingPortal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey)
+	if err != nil {
+		return err
+	}
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
@@ -199,7 +203,39 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 			return chatInfo, nil
 		},
 	})
-	return resultToError(res)
+	if err = resultToError(res); err != nil || channel == nil || !channel.Forum {
+		return err
+	}
+	if (existingPortal == nil || existingPortal.MXID == "") && !tc.metadata.IsBot {
+		tc.syncForumTopicsInBackground(ctx, update.ChannelID)
+	}
+	editTimeLimit := hasEditTimeLimit(channel)
+	topics, err := tc.main.Store.Topic.GetAll(ctx, update.ChannelID)
+	if err != nil {
+		return err
+	}
+	for _, topicID := range topics {
+		res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventChatInfoChange,
+				PortalKey: tc.makePortalKeyFromID(ids.PeerTypeChannel, update.ChannelID, topicID),
+				LogContext: func(c zerolog.Context) zerolog.Context {
+					return c.Str("tg_event", "updateChannel").Int("topic_id", topicID)
+				},
+			},
+			ChatInfoChange: &bridgev2.ChatInfoChange{
+				ChatInfo: &bridgev2.ChatInfo{
+					ExtraUpdates: func(ctx context.Context, portal *bridgev2.Portal) bool {
+						return portal.Metadata.(*PortalMetadata).SetEditTimeLimit(tc.telegramUserID, editTimeLimit)
+					},
+				},
+			},
+		})
+		if err = resultToError(res); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func telegramViewLimit(ttl int) *event.BeeperViewLimitedMedia {
@@ -1081,6 +1117,14 @@ func (tc *TelegramClient) onDeleteMessages(ctx context.Context, channelID int64,
 		return nil
 	}
 
+	start := time.Now()
+	trackDeletion := func() {
+		tc.userLogin.TrackAnalytics("Telegram Message Deletion", map[string]any{
+			"duration_ms": time.Since(start).Milliseconds(),
+			"count":       len(messages),
+			"is_channel":  channelID != 0,
+		})
+	}
 	if channelID != 0 {
 		if !tc.allowPortalDeletion(ctx, tc.makePortalKeyFromPeer(&tg.PeerChannel{ChannelID: channelID}, 0), len(messages)) {
 			return nil
@@ -1103,6 +1147,7 @@ func (tc *TelegramClient) onDeleteMessages(ctx context.Context, channelID int64,
 				return err
 			}
 		}
+		trackDeletion()
 		return nil
 	}
 
@@ -1146,6 +1191,7 @@ func (tc *TelegramClient) onDeleteMessages(ctx context.Context, channelID int64,
 			return err
 		}
 	}
+	trackDeletion()
 	return nil
 }
 
@@ -1291,6 +1337,7 @@ func (tc *TelegramClient) onEntities(ctx context.Context, users []tg.UserClass, 
 		zerolog.Ctx(ctx).Trace().Stringer("channel", channel).Msg("Raw channel info in update")
 		if channel.GetLeft() {
 			tc.selfLeaveChat(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, channel.ID, 0), fmt.Errorf("left flag in entity update"))
+			ctx = context.WithoutCancel(ctx)
 		}
 		if _, err := tc.updateChannel(ctx, channel); err != nil {
 			return err
@@ -1640,6 +1687,42 @@ func (tc *TelegramClient) onOwnReadReceipt(portalKey networkid.PortalKey, maxID 
 		ReadUpToStreamOrder: int64(maxID),
 	})
 	return resultToError(res)
+}
+
+func (tc *TelegramClient) syncChannelReadState(ctx context.Context, channelID int64) error {
+	portalKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0)
+	if tc.metadata.IsBot {
+		return nil
+	} else if portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey); err != nil {
+		return err
+	} else if portal == nil || portal.MXID == "" {
+		return nil
+	}
+	peer, _, err := tc.inputPeerForPortalID(ctx, portalKey.ID)
+	if err != nil {
+		return err
+	}
+	var dialogs *tg.MessagesPeerDialogs
+	retry := true
+	for attempts := 0; retry && attempts < 5; attempts++ {
+		dialogs, err = APICallWithUpdates(ctx, tc, func() (*tg.MessagesPeerDialogs, error) {
+			return tc.client.API().MessagesGetPeerDialogs(ctx, []tg.InputDialogPeerClass{&tg.InputDialogPeer{Peer: peer}})
+		})
+		retry, err = tgerr.FloodWait(ctx, err, tgerr.FloodWaitWithMaxDuration(5*time.Second))
+	}
+	if err != nil {
+		return err
+	}
+	for _, d := range dialogs.Dialogs {
+		if dialog, ok := d.(*tg.Dialog); ok {
+			readUpTo := dialog.ReadInboxMaxID
+			if dialog.UnreadCount == 0 && !dialog.UnreadMark {
+				readUpTo = dialog.TopMessage
+			}
+			return tc.onOwnReadReceipt(portalKey, readUpTo)
+		}
+	}
+	return nil
 }
 
 func (tc *TelegramClient) inputPeerForPortalID(ctx context.Context, portalID networkid.PortalID) (tg.InputPeerClass, int, error) {
