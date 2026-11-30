@@ -31,6 +31,8 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
+	"go.mau.fi/util/variationselector"
+
 	"go.mau.fi/mautrix-telegram/pkg/connector/emojis"
 	"go.mau.fi/mautrix-telegram/pkg/connector/ids"
 	"go.mau.fi/mautrix-telegram/pkg/connector/store"
@@ -144,6 +146,9 @@ func JoinEntityString(with string, strings ...*EntityString) *EntityString {
 	totalLen := 0
 	totalEntities := 0
 	for _, s := range strings {
+		if s == nil {
+			continue
+		}
 		totalLen += len(s.String)
 		totalEntities += len(s.Entities)
 	}
@@ -219,6 +224,9 @@ func (es *EntityString) Substring(end int) *EntityString {
 	}
 	if end >= len(es.String) {
 		return es
+	}
+	if end > 0 && es.String[end-1] >= 0xd800 && es.String[end-1] < 0xdc00 {
+		end--
 	}
 	DebugLog("SUBSTRING %d %q %+v\n", end, es.String, es.Entities)
 	newEntities := make(telegramfmt.BodyRangeList, 0, len(es.Entities))
@@ -429,7 +437,7 @@ func (parser *HTMLParser) getGhostDetails(ctx context.Context, portal *bridgev2.
 func (parser *HTMLParser) linkToString(node *html.Node, ctx Context) *EntityString {
 	str := parser.nodeToTagAwareString(node.FirstChild, ctx)
 	href := parser.getAttribute(node, "href")
-	if len(href) == 0 {
+	if str == nil || len(href) == 0 {
 		return str
 	}
 	linkText := str.String.String()
@@ -477,6 +485,13 @@ func (parser *HTMLParser) linkToString(node *html.Node, ctx Context) *EntityStri
 	}
 }
 
+func customEmojiFallback(alt string) string {
+	if _, ok := emojis.GetEmojiDocumentID(variationselector.Remove(alt)); ok {
+		return alt
+	}
+	return "\u2728\ufe0f"
+}
+
 func (parser *HTMLParser) imgToString(node *html.Node, ctx Context) *EntityString {
 	src := parser.getAttribute(node, "src")
 	alt := parser.getAttribute(node, "alt")
@@ -489,13 +504,11 @@ func (parser *HTMLParser) imgToString(node *html.Node, ctx Context) *EntityStrin
 		// Note: the sticker peer type is only allowed here because custom emoji packs
 		// used to be accidentally imported with the wrong type.
 		if err == nil && (parsedMediaInfo.PeerType == ids.FakePeerTypeEmoji || parsedMediaInfo.PeerType == ids.FakePeerTypeSticker) {
-			return NewEntityString("\u2728\ufe0f").Format(telegramfmt.Style{Type: telegramfmt.StyleCustomEmoji, EmojiInfo: emojis.EmojiInfo{DocumentID: parsedMediaInfo.ID}})
+			return NewEntityString(customEmojiFallback(alt)).Format(telegramfmt.Style{Type: telegramfmt.StyleCustomEmoji, EmojiInfo: emojis.EmojiInfo{DocumentID: parsedMediaInfo.ID}})
 		}
 	} else if file, _ := parser.Store.TelegramFile.GetByMXC(ctx.Ctx, id.ContentURIString(src)); file != nil {
 		if documentID, err := strconv.ParseInt(string(file.LocationID), 10, 64); err == nil {
-			// Hardcode to a sparkle emoji because telegram requires the custom emoji fallback to be an emoji,
-			// but we don't know the actual emoji that should be used.
-			return NewEntityString("\u2728\ufe0f").Format(telegramfmt.Style{Type: telegramfmt.StyleCustomEmoji, EmojiInfo: emojis.EmojiInfo{DocumentID: documentID}})
+			return NewEntityString(customEmojiFallback(alt)).Format(telegramfmt.Style{Type: telegramfmt.StyleCustomEmoji, EmojiInfo: emojis.EmojiInfo{DocumentID: documentID}})
 		}
 	}
 	return NewEntityString(alt)
