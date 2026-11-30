@@ -818,12 +818,12 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 	case *tg.MessageActionGiftCode:
 		return tc.queueServiceNotice(eventMeta, msg, withGiftMessage("Sent a gift: "+premiumMonthsText(action.Days), action.Message))
 	case *tg.MessageActionGiftStars:
-		return tc.queueServiceNotice(eventMeta, msg, "Sent a gift: "+starsText(action.Stars))
+		return tc.queueServiceNotice(eventMeta, msg, "Sent a gift: "+starsText(int(action.Stars)))
 	case *tg.MessageActionStarGift:
 		body := "Sent a gift"
 		switch gift := action.Gift.(type) {
 		case *tg.StarGift:
-			body = "Sent a gift for " + starsText(gift.Stars)
+			body = "Sent a gift for " + starsText(int(gift.Stars))
 			if gift.Title != "" {
 				body += ": " + gift.Title
 			}
@@ -838,7 +838,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 		} else if resale, ok := action.GetResaleAmount(); ok {
 			body = "Sent a gift"
 			if stars, ok := resale.(*tg.StarsAmount); ok {
-				body = "Sent a gift for " + starsText(stars.Amount)
+				body = "Sent a gift for " + starsText(int(stars.Amount))
 			}
 		} else if action.Transferred {
 			body = "Transferred a gift"
@@ -855,20 +855,13 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 	}
 }
 
+var monthsPluralizer = exfmt.Pluralizable("month")
+
 func premiumMonthsText(days int) string {
-	months := days / 30
-	if months == 1 {
-		return "1 Month Premium"
-	}
-	return fmt.Sprintf("%d Months Premium", months)
+	return fmt.Sprintf("%s of Telegram Premium", monthsPluralizer(days/30))
 }
 
-func starsText(stars int64) string {
-	if stars == 1 {
-		return "1 Star"
-	}
-	return fmt.Sprintf("%d Stars", stars)
-}
+var starsText = exfmt.Pluralizable("Star")
 
 func withGiftMessage(body string, message tg.TextWithEntities) string {
 	if message.Text == "" {
