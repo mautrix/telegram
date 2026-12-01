@@ -501,8 +501,9 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 			ChatInfoChange: &bridgev2.ChatInfoChange{
 				MemberChanges: &bridgev2.ChatMemberList{
 					MemberMap: bridgev2.ChatMemberMap{}.Set(bridgev2.ChatMember{
-						EventSender: tc.senderForUserID(action.UserID),
-						Membership:  event.MembershipLeave,
+						EventSender:    tc.senderForUserID(action.UserID),
+						Membership:     event.MembershipLeave,
+						PrevMembership: event.MembershipJoin,
 					}),
 				},
 			},
