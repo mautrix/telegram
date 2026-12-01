@@ -510,11 +510,7 @@ func (tc *TelegramClient) wrapFullChatInfo(portalID networkid.PortalID, fullChat
 		mfm.ParticipantsHidden = !typedFullChat.CanViewParticipants || typedFullChat.ParticipantsHidden
 		if linkedChatID, ok := typedFullChat.GetLinkedChatID(); ok && !mfm.IsBroadcast && info.Members.PowerLevels != nil {
 			linkedChannelMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(linkedChatID))
-			customPL := info.Members.PowerLevels.Custom
-			info.Members.PowerLevels.Custom = func(content *event.PowerLevelsEventContent) bool {
-				changed := customPL != nil && customPL(content)
-				return content.EnsureUserLevel(linkedChannelMXID, *postMessagesPowerLevel) || changed
-			}
+			info.Members.PowerLevels.SetExtraUser(linkedChannelMXID, *postMessagesPowerLevel)
 		}
 	case *tg.CommunityFull:
 	}
