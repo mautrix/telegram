@@ -700,9 +700,15 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 		info, err := tc.getDMChatInfo(id)
 		if err != nil {
 			return nil, err
-		} else if portal.MXID == "" {
-			info.UserLocal = &bridgev2.UserLocalPortalInfo{
-				MutedUntil: tc.getMutedUntil(ctx, &tg.InputNotifyUsers{}, tg.PeerNotifySettings{}, nil),
+		} else if portal.MXID == "" && !tc.metadata.IsBot {
+			if inputPeer, _, err := tc.inputPeerForPortalID(ctx, portal.ID); err != nil {
+				zerolog.Ctx(ctx).Err(err).Msg("Failed to get input peer to get notification settings")
+			} else if settings, err := tc.client.API().AccountGetNotifySettings(ctx, &tg.InputNotifyPeer{Peer: inputPeer}); err != nil {
+				zerolog.Ctx(ctx).Err(err).Msg("Failed to get notification settings")
+			} else {
+				info.UserLocal = &bridgev2.UserLocalPortalInfo{
+					MutedUntil: tc.getMutedUntil(ctx, &tg.InputNotifyUsers{}, *settings, nil),
+				}
 			}
 		}
 		return info, nil
