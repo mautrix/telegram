@@ -450,7 +450,6 @@ func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
 			return nil
 		}
 		var lastTopic *tg.ForumTopic
-		hasNewer := false
 		for _, rawTopic := range resp.Topics {
 			topic, ok := rawTopic.(*tg.ForumTopic)
 			if !ok {
@@ -460,7 +459,6 @@ func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
 			if topic.TopMessage <= oldestLastMessageID {
 				continue
 			}
-			hasNewer = true
 			if lastMessageID, ok := lastMessageIDs[topic.ID]; topic.ID == 1 || (ok && topic.TopMessage <= lastMessageID) {
 				continue
 			}
@@ -486,7 +484,7 @@ func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
 				log.Err(err).Int("topic_id", topic.ID).Msg("Failed to resync topic")
 			}
 		}
-		if lastTopic == nil || len(resp.Topics) < req.Limit || (!hasNewer && !resp.OrderByCreateDate) {
+		if lastTopic == nil || len(resp.Topics) < req.Limit || (!resp.OrderByCreateDate && lastTopic.TopMessage <= oldestLastMessageID) {
 			return nil
 		}
 		req.OffsetTopic, req.OffsetID, req.OffsetDate = lastTopic.ID, lastTopic.TopMessage, lastTopic.Date
