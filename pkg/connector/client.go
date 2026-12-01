@@ -113,6 +113,7 @@ type TelegramClient struct {
 	reactionCapsStale         atomic.Bool
 
 	recentMessageRooms *exsync.RingBuffer[networkid.MessageID, networkid.PortalKey]
+	pendingWebPages    *exsync.RingBuffer[networkid.MessageID, *tg.Message]
 	chatMigrateSender  *exsync.Map[int64, bridgev2.EventSender]
 
 	telegramFmtParams *telegramfmt.FormatParams
@@ -154,6 +155,7 @@ type TelegramClient struct {
 var (
 	_ bridgev2.NetworkAPI                        = (*TelegramClient)(nil)
 	_ bridgev2.MatrixSendErrorHandlingNetworkAPI = (*TelegramClient)(nil)
+	_ bridgev2.NetworkAPIWithUserID              = (*TelegramClient)(nil)
 )
 
 var messageLinkRegex = regexp.MustCompile(`^https?://t(?:elegram)?\.(?:me|dog)/([A-Za-z][A-Za-z0-9_]{3,31}[A-Za-z0-9]|[Cc]/[0-9]{1,20})/([0-9]{1,20})(?:/([0-9]{1,20}))?$`)
@@ -212,6 +214,7 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		stickerPacksByID:   map[int64]*stickerPackCache{},
 
 		recentMessageRooms:    exsync.NewRingBuffer[networkid.MessageID, networkid.PortalKey](32),
+		pendingWebPages:       exsync.NewRingBuffer[networkid.MessageID, *tg.Message](32),
 		chatMigrateSender:     exsync.NewMap[int64, bridgev2.EventSender](),
 		forbiddenSenderChecks: exsync.NewMap[string, time.Time](),
 
@@ -752,6 +755,13 @@ func (tc *TelegramClient) IsLoggedIn() bool {
 	return tc != nil && tc.client != nil &&
 		tc.clientInitialized.IsSet() && !tc.clientDone.IsSet() &&
 		tc.metadata.Session.HasAuthKey()
+}
+
+func (tc *TelegramClient) GetUserID() networkid.UserID {
+	if tc == nil {
+		return ""
+	}
+	return tc.userID
 }
 
 func (tc *TelegramClient) LogoutRemote(ctx context.Context) {
