@@ -93,6 +93,16 @@ var (
 )
 
 func loginRespError(ctx context.Context, err error) error {
+	mapped := telegramRespError(ctx, err)
+	if respErr, ok := mapped.(bridgev2.RespError); ok {
+		if tgErr, ok := tgerr.As(err); ok {
+			return respErr.WithLoginErrorKind(loginErrorKind(tgErr))
+		}
+	}
+	return mapped
+}
+
+func telegramRespError(ctx context.Context, err error) error {
 	tgErr, ok := tgerr.As(err)
 	if !ok {
 		return err
@@ -100,19 +110,17 @@ func loginRespError(ctx context.Context, err error) error {
 	zerolog.Ctx(ctx).Err(err).Msg("Telegram request failed")
 	var mapped bridgev2.RespError
 	switch {
-	case tgErr.Code == 420 || strings.HasSuffix(tgErr.Type, "_FLOOD"):
-		mapped = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage(humanise.Error(err)).WithStatus(http.StatusBadRequest)).
-			WithLoginErrorKind(mautrix.LoginErrorKindRemoteLimit)
+	case isFloodError(tgErr):
+		mapped = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage(humanise.Error(err)).WithStatus(http.StatusBadRequest))
 	case tgErr.Code >= 400 && tgErr.Code < 500:
 		statusCode := http.StatusBadRequest
 		if tgErr.Code == http.StatusForbidden {
 			statusCode = http.StatusForbidden
 		}
 		mapped = bridgev2.RespError{
-			ErrCode:        "FI.MAU.TELEGRAM." + tgErr.Type,
-			Err:            humanise.Error(err),
-			StatusCode:     statusCode,
-			LoginErrorKind: loginErrorKindForType(tgErr.Type),
+			ErrCode:    "FI.MAU.TELEGRAM." + tgErr.Type,
+			Err:        humanise.Error(err),
+			StatusCode: statusCode,
 		}
 	default:
 		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("Telegram returned an internal error"))
@@ -120,8 +128,15 @@ func loginRespError(ctx context.Context, err error) error {
 	return mapped.WithInternalError(err)
 }
 
-func loginErrorKindForType(errType string) mautrix.LoginErrorKind {
-	switch errType {
+func isFloodError(tgErr *tgerr.Error) bool {
+	return tgErr.Code == 420 || strings.HasSuffix(tgErr.Type, "_FLOOD")
+}
+
+func loginErrorKind(tgErr *tgerr.Error) mautrix.LoginErrorKind {
+	if isFloodError(tgErr) {
+		return mautrix.LoginErrorKindRemoteLimit
+	}
+	switch tgErr.Type {
 	case "PHONE_NUMBER_INVALID", "PHONE_CODE_INVALID", "PHONE_CODE_EMPTY", "PHONE_CODE_EXPIRED",
 		"PASSWORD_HASH_INVALID", "ACCESS_TOKEN_INVALID", "ACCESS_TOKEN_EXPIRED":
 		return mautrix.LoginErrorKindUserInput

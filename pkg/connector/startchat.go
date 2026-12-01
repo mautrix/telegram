@@ -115,7 +115,7 @@ func (tc *TelegramClient) resolveUserID(ctx context.Context, userID int64) (resp
 }
 
 func wrapUnknownError(ctx context.Context, thing string, err error) error {
-	return loginRespError(ctx, fmt.Errorf("%s: %w", thing, err))
+	return telegramRespError(ctx, fmt.Errorf("%s: %w", thing, err))
 }
 
 func (tc *TelegramClient) resolveUsername(ctx context.Context, username string, expectedID int64) (*bridgev2.ResolveIdentifierResponse, error) {
