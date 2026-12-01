@@ -43,6 +43,7 @@ type channelState struct {
 	tracer     trace.Tracer
 	handler    telegram.UpdateHandler
 	onTooLong  func(channelID int64) error
+	onEntities func(ctx context.Context, users []tg.UserClass, chats []tg.ChatClass) error
 
 	runCtx context.Context
 	stop   context.CancelCauseFunc
@@ -59,6 +60,7 @@ type channelStateConfig struct {
 	Storage          StateStorage
 	Handler          telegram.UpdateHandler
 	OnChannelTooLong func(channelID int64) error
+	OnEntities       func(ctx context.Context, users []tg.UserClass, chats []tg.ChatClass) error
 	Logger           *zap.Logger
 	Tracer           trace.Tracer
 }
@@ -79,6 +81,7 @@ func newChannelState(ctx context.Context, cfg channelStateConfig) *channelState 
 		log:        cfg.Logger,
 		handler:    cfg.Handler,
 		onTooLong:  cfg.OnChannelTooLong,
+		onEntities: cfg.OnEntities,
 		tracer:     cfg.Tracer,
 	}
 
@@ -96,8 +99,19 @@ func newChannelState(ctx context.Context, cfg channelStateConfig) *channelState 
 
 var ErrRemoveChannelState = errors.New("remove channel state")
 
-func (s *channelState) Run(ctx context.Context) error {
+func (s *channelState) isRemoved() bool {
+	return errors.Is(context.Cause(s.runCtx), ErrRemoveChannelState)
+}
+
+func (s *channelState) Run(ctx context.Context, resync bool) error {
 	defer s.stop(nil)
+	if resync {
+		if err := s.onTooLong(s.channelID); err != nil {
+			return fmt.Errorf("%w: failed to resync channel without stored pts: %w", ErrRemoveChannelState, err)
+		} else if err = s.storage.SetChannelPts(s.runCtx, s.selfID, s.channelID, s.pts.State()); err != nil {
+			s.log.Error("SetChannelPts error", zap.Error(err))
+		}
+	}
 	// Subscribe to channel updates.
 	if err := s.getDifference(s.runCtx); err != nil {
 		s.log.Error("Failed to subscribe to channel updates", zap.Error(err))
@@ -106,6 +120,9 @@ func (s *channelState) Run(ctx context.Context) error {
 	for {
 		select {
 		case u := <-s.updates:
+			if s.runCtx.Err() != nil {
+				continue
+			}
 			ctx := trace.ContextWithSpanContext(s.runCtx, u.span)
 			if err := s.handleUpdate(ctx, u.update, u.entities); err != nil {
 				s.log.Error("Handle update error", zap.Error(err))
@@ -182,6 +199,10 @@ func (s *channelState) applyPts(ctx context.Context, state int, updates []update
 		ents.Merge(update.Entities)
 	}
 
+	if s.isRemoved() {
+		return nil
+	}
+
 	if err := s.handler.Handle(ctx, &tg.Updates{
 		Updates: converted,
 		Users:   ents.Users,
@@ -253,13 +274,26 @@ func (s *channelState) getDifference(ctx context.Context) error {
 		}
 
 		if len(diff.NewMessages) > 0 {
+			if err := s.onEntities(ctx, diff.Users, diff.Chats); err != nil {
+				s.log.Error("Handle entities error (getDifference)", zap.Error(err))
+			}
 			if err := s.handler.Handle(ctx, &tg.Updates{
 				Updates: msgsToUpdates(diff.NewMessages, true),
 				Users:   diff.Users,
 				Chats:   diff.Chats,
 			}); err != nil {
-				return err
+				if !s.isRemoved() {
+					return err
+				}
+				s.log.Warn("Handle error after channel state removal (getDifference)", zap.Error(err))
 			}
+		}
+
+		if s.isRemoved() {
+			if err := s.storage.SetChannelPts(context.WithoutCancel(ctx), s.selfID, s.channelID, diff.Pts); err != nil {
+				s.log.Warn("SetChannelPts error (getDifference after remove)", zap.Error(err))
+			}
+			return nil
 		}
 
 		if err := s.storage.SetChannelPts(ctx, s.selfID, s.channelID, diff.Pts); err != nil {
@@ -338,7 +372,9 @@ func (s *channelState) waitIgnoringUpdates(ctx context.Context, dur time.Duratio
 }
 
 func (s *channelState) getDifferenceLogger(ctx context.Context) {
-	if err := s.getDifference(ctx); err != nil {
+	if err := s.getDifference(ctx); errors.Is(err, context.Canceled) {
+		s.log.Warn("get channel difference error", zap.Error(err))
+	} else if err != nil {
 		s.log.Error("get channel difference error", zap.Error(err))
 	}
 }

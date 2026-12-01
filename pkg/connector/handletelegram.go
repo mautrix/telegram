@@ -44,6 +44,7 @@ import (
 	"go.mau.fi/mautrix-telegram/pkg/connector/media"
 	"go.mau.fi/mautrix-telegram/pkg/connector/store"
 	"go.mau.fi/mautrix-telegram/pkg/connector/tljson"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram/auth"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tgerr"
 )
@@ -63,7 +64,7 @@ func (tc *TelegramClient) selfLeaveChat(ctx context.Context, portalKey networkid
 	}
 	if peerType == ids.PeerTypeChannel {
 		tc.updatesManager.RemoveChannel(id, reason)
-		topics, err := tc.main.Store.Topic.GetAll(ctx, id)
+		topics, err := tc.main.Store.Topic.GetAll(context.WithoutCancel(ctx), id)
 		if err != nil {
 			return err
 		}
@@ -170,6 +171,10 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 		log.Debug().Msg("Update was for a left channel. Leaving the channel.")
 		return tc.selfLeaveChat(ctx, portalKey, fmt.Errorf("channel has left=true after UpdateChannel"))
 	}
+	existingPortal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey)
+	if err != nil {
+		return err
+	}
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
@@ -198,7 +203,39 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 			return chatInfo, nil
 		},
 	})
-	return resultToError(res)
+	if err = resultToError(res); err != nil || channel == nil || !channel.Forum {
+		return err
+	}
+	if (existingPortal == nil || existingPortal.MXID == "") && !tc.metadata.IsBot {
+		tc.syncForumTopicsInBackground(ctx, update.ChannelID)
+	}
+	editTimeLimit := hasEditTimeLimit(channel)
+	topics, err := tc.main.Store.Topic.GetAll(ctx, update.ChannelID)
+	if err != nil {
+		return err
+	}
+	for _, topicID := range topics {
+		res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventChatInfoChange,
+				PortalKey: tc.makePortalKeyFromID(ids.PeerTypeChannel, update.ChannelID, topicID),
+				LogContext: func(c zerolog.Context) zerolog.Context {
+					return c.Str("tg_event", "updateChannel").Int("topic_id", topicID)
+				},
+			},
+			ChatInfoChange: &bridgev2.ChatInfoChange{
+				ChatInfo: &bridgev2.ChatInfo{
+					ExtraUpdates: func(ctx context.Context, portal *bridgev2.Portal) bool {
+						return portal.Metadata.(*PortalMetadata).SetEditTimeLimit(tc.telegramUserID, editTimeLimit)
+					},
+				},
+			},
+		})
+		if err = resultToError(res); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func telegramViewLimit(ttl int) *event.BeeperViewLimitedMedia {
@@ -313,6 +350,7 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 			ConvertMessageFunc: tc.convertToMatrix,
 		})
 		tc.recentMessageRooms.Push(msgID, portalKey)
+		tc.trackPendingWebPage(msg)
 
 		if err := resultToError(res); err != nil {
 			return err
@@ -464,8 +502,9 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 			ChatInfoChange: &bridgev2.ChatInfoChange{
 				MemberChanges: &bridgev2.ChatMemberList{
 					MemberMap: bridgev2.ChatMemberMap{}.Set(bridgev2.ChatMember{
-						EventSender: tc.senderForUserID(action.UserID),
-						Membership:  event.MembershipLeave,
+						EventSender:    tc.senderForUserID(action.UserID),
+						Membership:     event.MembershipLeave,
+						PrevMembership: event.MembershipJoin,
 					}),
 				},
 			},
@@ -776,12 +815,61 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 		return tc.queueServiceNotice(eventMeta, msg, body)
 	case *tg.MessageActionSetChatWallPaper:
 		return tc.queueServiceNotice(eventMeta, msg, "Set a new wallpaper for this chat")
+	case *tg.MessageActionGiftPremium:
+		return tc.queueServiceNotice(eventMeta, msg, withGiftMessage("Sent a gift: "+premiumMonthsText(action.Days), action.Message))
+	case *tg.MessageActionGiftCode:
+		return tc.queueServiceNotice(eventMeta, msg, withGiftMessage("Sent a gift: "+premiumMonthsText(action.Days), action.Message))
+	case *tg.MessageActionGiftStars:
+		return tc.queueServiceNotice(eventMeta, msg, "Sent a gift: "+starsText(int(action.Stars)))
+	case *tg.MessageActionStarGift:
+		body := "Sent a gift"
+		switch gift := action.Gift.(type) {
+		case *tg.StarGift:
+			body = "Sent a gift for " + starsText(int(gift.Stars))
+			if gift.Title != "" {
+				body += ": " + gift.Title
+			}
+		case *tg.StarGiftUnique:
+			body = fmt.Sprintf("Sent a unique collectible item: %s #%d", gift.Title, gift.Num)
+		}
+		return tc.queueServiceNotice(eventMeta, msg, withGiftMessage(body, action.Message))
+	case *tg.MessageActionStarGiftUnique:
+		body := "Unique collectible"
+		if action.Upgrade {
+			body = "Turned the gift into a unique collectible"
+		} else if resale, ok := action.GetResaleAmount(); ok {
+			body = "Sent a gift"
+			if stars, ok := resale.(*tg.StarsAmount); ok {
+				body = "Sent a gift for " + starsText(int(stars.Amount))
+			}
+		} else if action.Transferred {
+			body = "Transferred a gift"
+		}
+		if gift, ok := action.Gift.(*tg.StarGiftUnique); ok {
+			body += fmt.Sprintf(": %s #%d", gift.Title, gift.Num)
+		}
+		return tc.queueServiceNotice(eventMeta, msg, body)
 	default:
 		log.Warn().
 			Type("action_type", action).
 			Msg("ignoring unknown action type")
 		return nil
 	}
+}
+
+var monthsPluralizer = exfmt.Pluralizable("month")
+
+func premiumMonthsText(days int) string {
+	return fmt.Sprintf("%s of Telegram Premium", monthsPluralizer(days/30))
+}
+
+var starsText = exfmt.Pluralizable("Star")
+
+func withGiftMessage(body string, message tg.TextWithEntities) string {
+	if message.Text == "" {
+		return body
+	}
+	return body + "\n\n" + message.Text
 }
 
 func (tc *TelegramClient) queueServiceNotice(eventMeta simplevent.EventMeta, msg *tg.MessageService, body string) error {
@@ -917,22 +1005,19 @@ func (tc *TelegramClient) onUserName(ctx context.Context, e tg.Entities, update 
 
 	userInfo := bridgev2.UserInfo{Identifiers: []string{}}
 
-	var firstUsername string
 	for _, ident := range ghost.Identifiers {
 		if !strings.HasPrefix(ident, "telegram:") {
 			userInfo.Identifiers = append(userInfo.Identifiers, ident)
 		}
 	}
 	for _, username := range update.Usernames {
-		if !username.Active {
-			continue
-		} else if firstUsername == "" {
-			firstUsername = username.Username
+		if username.Active {
+			userInfo.Identifiers = append(userInfo.Identifiers, fmt.Sprintf("telegram:%s", username.Username))
 		}
-		userInfo.Identifiers = append(userInfo.Identifiers, fmt.Sprintf("telegram:%s", username.Username))
 	}
 	slices.Sort(userInfo.Identifiers)
 	userInfo.Identifiers = slices.Compact(userInfo.Identifiers)
+	firstUsername := primaryUsername("", update.Usernames)
 	err = tc.main.Store.Username.Set(ctx, ids.PeerTypeUser, update.UserID, firstUsername)
 	if err != nil {
 		return fmt.Errorf("failed to store username: %w", err)
@@ -973,6 +1058,7 @@ func (tc *TelegramClient) onDeleteMessages(ctx context.Context, channelID int64,
 		return nil
 	}
 
+	start := time.Now()
 	for _, messageID := range messages {
 		wrappedMessageID := ids.MakeMessageID(channelID, messageID)
 		var portalKey networkid.PortalKey
@@ -1004,6 +1090,12 @@ func (tc *TelegramClient) onDeleteMessages(ctx context.Context, channelID int64,
 			return err
 		}
 	}
+	end := time.Since(start)
+	tc.userLogin.TrackAnalytics("Telegram Message Deletion", map[string]any{
+		"duration_ms": end.Milliseconds(),
+		"count":       len(messages),
+		"is_channel":  channelID != 0,
+	})
 	return nil
 }
 
@@ -1063,10 +1155,34 @@ func (tc *TelegramClient) onDifferenceStuck(stuck bool, err error) {
 	}
 }
 
+func (tc *TelegramClient) onEntitiesWrapper(ctx context.Context, users []tg.UserClass, chats []tg.ChatClass) error {
+	if len(users) == 0 && len(chats) == 0 {
+		return nil
+	}
+	return tc.runWithStuckCheck(ctx, func() error {
+		return tc.onEntities(ctx, users, chats)
+	})
+}
+
+func (tc *TelegramClient) dispatchUpdates(ctx context.Context, updates tg.UpdatesClass) error {
+	if u, ok := updates.(*tg.Updates); ok {
+		if err := tc.onEntitiesWrapper(ctx, u.Users, u.Chats); err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to handle entities in updates")
+		}
+	}
+	return tc.dispatcher.Handle(ctx, updates)
+}
+
 func (tc *TelegramClient) onUpdateWrapper(ctx context.Context, e tg.Entities, upd tg.UpdateClass) error {
+	return tc.runWithStuckCheck(ctx, func() error {
+		return tc.onUpdate(ctx, e, upd)
+	})
+}
+
+func (tc *TelegramClient) runWithStuckCheck(ctx context.Context, fn func() error) error {
 	doneChan := make(chan error, 1)
 	go func() {
-		doneChan <- tc.onUpdate(ctx, e, upd)
+		doneChan <- fn()
 	}()
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
@@ -1098,36 +1214,44 @@ func (tc *TelegramClient) onUpdateWrapper(ctx context.Context, e tg.Entities, up
 			if errors.Is(err, ErrChatInfoUnavailable) {
 				zerolog.Ctx(ctx).Warn().Err(err).Msg("Update handling failed due to chat info fetch error")
 				return nil
+			} else if tgErr, ok := tgerr.As(err); ok && tgErr.Code >= 400 && tgErr.Code < 500 && tgErr.Code != 420 && !auth.IsUnauthorized(err) {
+				zerolog.Ctx(ctx).Warn().Err(err).Msg("Update handling failed due to Telegram API error")
+				return nil
 			}
 			return err
 		}
 	}
 }
 
-func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.UpdateClass) error {
-	zerolog.Ctx(ctx).Trace().Stringer("update", upd).Msg("Raw update")
-	for userID, user := range e.Users {
+func (tc *TelegramClient) onEntities(ctx context.Context, users []tg.UserClass, chats []tg.ChatClass) error {
+	for userID, user := range tg.UserClassArray(users).NotEmptyToMap() {
 		zerolog.Ctx(ctx).Trace().Stringer("user", user).Msg("Raw user info in update")
 		if _, err := tc.updateGhost(ctx, userID, user); err != nil {
 			return err
 		}
 	}
-	for chatID, chat := range e.Chats {
+	for chatID, chat := range tg.ChatClassArray(chats).ChatToMap() {
 		zerolog.Ctx(ctx).Trace().Stringer("chat", chat).Msg("Raw chat info in update")
 		if chat.GetLeft() {
 			// TODO don't ignore errors
 			tc.selfLeaveChat(ctx, tc.makePortalKeyFromID(ids.PeerTypeChat, chatID, 0), fmt.Errorf("left flag in entity update"))
 		}
 	}
-	for _, channel := range e.Channels {
+	for _, channel := range tg.ChatClassArray(chats).ChannelToMap() {
 		zerolog.Ctx(ctx).Trace().Stringer("channel", channel).Msg("Raw channel info in update")
 		if channel.GetLeft() {
 			tc.selfLeaveChat(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, channel.ID, 0), fmt.Errorf("left flag in entity update"))
+			ctx = context.WithoutCancel(ctx)
 		}
 		if _, err := tc.updateChannel(ctx, channel); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.UpdateClass) error {
+	zerolog.Ctx(ctx).Trace().Stringer("update", upd).Msg("Raw update")
 	switch update := upd.(type) {
 	case *tg.UpdateNewMessage:
 		return tc.onUpdateNewMessage(ctx, e, update)
@@ -1181,6 +1305,10 @@ func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.Up
 		return tc.onChat(ctx, e, update)
 	case *tg.UpdatePhoneCall:
 		return tc.onPhoneCall(ctx, e, update)
+	case *tg.UpdateWebPage:
+		return tc.onWebPage(ctx, update.Webpage)
+	case *tg.UpdateChannelWebPage:
+		return tc.onWebPage(ctx, update.Webpage)
 	case *tg.UpdateUserStatus:
 		// ignored
 		return nil
@@ -1289,6 +1417,7 @@ func (tc *TelegramClient) onMessageEdit(ctx context.Context, update IGetMessage)
 			Msg("edit message is not *tg.Message")
 		return nil
 	}
+	tc.trackPendingWebPage(msg)
 
 	topicID := tc.getTopicID(ctx, msg.PeerID, msg.ReplyTo)
 	// Channels don't use edits to signal reactions, and when sending the first reaction they send a no-op edit
@@ -1300,7 +1429,10 @@ func (tc *TelegramClient) onMessageEdit(ctx context.Context, update IGetMessage)
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to handle reactions on edited message")
 		}
 	}
+	return tc.queueMessageEdit(ctx, msg, topicID, time.Unix(int64(msg.EditDate), 0))
+}
 
+func (tc *TelegramClient) queueMessageEdit(ctx context.Context, msg *tg.Message, topicID int, timestamp time.Time) error {
 	portalKey := tc.makePortalKeyFromPeer(msg.PeerID, topicID)
 	portal, err := tc.main.Bridge.GetPortalByKey(ctx, portalKey)
 	if err != nil {
@@ -1330,7 +1462,7 @@ func (tc *TelegramClient) onMessageEdit(ctx context.Context, update IGetMessage)
 			},
 			Sender:    sender,
 			PortalKey: portalKey,
-			Timestamp: time.Unix(int64(msg.EditDate), 0),
+			Timestamp: timestamp,
 		},
 		ID:            ids.GetMessageIDFromMessage(msg),
 		TargetMessage: ids.GetMessageIDFromMessage(msg),
@@ -1370,6 +1502,48 @@ func (tc *TelegramClient) onMessageEdit(ctx context.Context, update IGetMessage)
 		},
 	})
 	return resultToError(res)
+}
+
+func (tc *TelegramClient) trackPendingWebPage(msg *tg.Message) {
+	msgID := ids.GetMessageIDFromMessage(msg)
+	if media, ok := msg.Media.(*tg.MessageMediaWebPage); ok && media.Webpage.TypeID() == tg.WebPagePendingTypeID {
+		if !tc.pendingWebPages.Replace(msgID, msg) {
+			tc.pendingWebPages.Push(msgID, msg)
+		}
+	} else {
+		tc.pendingWebPages.Replace(msgID, nil)
+	}
+}
+
+func (tc *TelegramClient) onWebPage(ctx context.Context, rawWebpage tg.WebPageClass) error {
+	webpage, ok := rawWebpage.(*tg.WebPage)
+	if !ok {
+		return nil
+	}
+	var messages []*tg.Message
+	tc.pendingWebPages.Iter(func(_ networkid.MessageID, msg *tg.Message) error {
+		if msg == nil {
+			return nil
+		}
+		pending, ok := msg.Media.(*tg.MessageMediaWebPage).Webpage.(*tg.WebPagePending)
+		if ok && pending.ID == webpage.ID {
+			messages = append(messages, msg)
+		}
+		return nil
+	})
+	for _, msg := range messages {
+		tc.pendingWebPages.Replace(ids.GetMessageIDFromMessage(msg), nil)
+		media := *msg.Media.(*tg.MessageMediaWebPage)
+		media.Webpage = webpage
+		edited := *msg
+		edited.Media = &media
+		edited.EditHide = true
+		err := tc.queueMessageEdit(ctx, &edited, rawGetTopicID(msg.ReplyTo), time.Time{})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (tc *TelegramClient) handleTyping(ctx context.Context, portal networkid.PortalKey, sender bridgev2.EventSender, action tg.SendMessageActionClass) error {
@@ -1467,6 +1641,42 @@ func (tc *TelegramClient) onOwnReadReceipt(portalKey networkid.PortalKey, maxID 
 		ReadUpToStreamOrder: int64(maxID),
 	})
 	return resultToError(res)
+}
+
+func (tc *TelegramClient) syncChannelReadState(ctx context.Context, channelID int64) error {
+	portalKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0)
+	if tc.metadata.IsBot {
+		return nil
+	} else if portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey); err != nil {
+		return err
+	} else if portal == nil || portal.MXID == "" {
+		return nil
+	}
+	peer, _, err := tc.inputPeerForPortalID(ctx, portalKey.ID)
+	if err != nil {
+		return err
+	}
+	var dialogs *tg.MessagesPeerDialogs
+	retry := true
+	for attempts := 0; retry && attempts < 5; attempts++ {
+		dialogs, err = APICallWithUpdates(ctx, tc, func() (*tg.MessagesPeerDialogs, error) {
+			return tc.client.API().MessagesGetPeerDialogs(ctx, []tg.InputDialogPeerClass{&tg.InputDialogPeer{Peer: peer}})
+		})
+		retry, err = tgerr.FloodWait(ctx, err, tgerr.FloodWaitWithMaxDuration(5*time.Second))
+	}
+	if err != nil {
+		return err
+	}
+	for _, d := range dialogs.Dialogs {
+		if dialog, ok := d.(*tg.Dialog); ok {
+			readUpTo := dialog.ReadInboxMaxID
+			if dialog.UnreadCount == 0 && !dialog.UnreadMark {
+				readUpTo = dialog.TopMessage
+			}
+			return tc.onOwnReadReceipt(portalKey, readUpTo)
+		}
+	}
+	return nil
 }
 
 func (tc *TelegramClient) inputPeerForPortalID(ctx context.Context, portalID networkid.PortalID) (tg.InputPeerClass, int, error) {
