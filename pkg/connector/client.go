@@ -234,33 +234,11 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		OnDiffTooLong:      client.onDifferenceTooLong,
 		OnDifferenceStuck:  client.onDifferenceStuck,
 		OnEntities:         client.onEntitiesWrapper,
-		OnChannelTooLong: func(channelID int64) error {
-			// TODO resync topics?
-			res := tc.Bridge.QueueRemoteEvent(login, &simplevent.ChatResync{
-				EventMeta: simplevent.EventMeta{
-					Type: bridgev2.RemoteEventChatResync,
-					LogContext: func(c zerolog.Context) zerolog.Context {
-						return c.Str("update", "channel_too_long").Int64("channel_id", channelID)
-					},
-					PortalKey: client.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0),
-				},
-				CheckNeedsBackfillFunc: func(ctx context.Context, latestMessage *database.Message) (bool, error) {
-					return true, nil
-				},
-			})
-			if err := resultToError(res); err != nil {
-				return err
-			}
-			ctx := login.Log.With().Int64("channel_id", channelID).Logger().WithContext(tc.Bridge.BackgroundCtx)
-			if err := client.syncChannelReadState(ctx, channelID); err != nil {
-				zerolog.Ctx(ctx).Err(err).Msg("Failed to sync channel read state after too long")
-			}
-			return nil
-		},
-		Handler:      client.dispatcher,
-		Logger:       zaplog.Named("gaps"),
-		Storage:      client.ScopedStore,
-		AccessHasher: client.ScopedStore,
+		OnChannelTooLong:   client.onChannelTooLong,
+		Handler:            client.dispatcher,
+		Logger:             zaplog.Named("gaps"),
+		Storage:            client.ScopedStore,
+		AccessHasher:       client.ScopedStore,
 	})
 	resolver, err := GetProxyResolver(tc.Config.ProxyConfig)
 	if err != nil {
@@ -401,6 +379,62 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 	}
 
 	return &client, err
+}
+
+func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
+	log := tc.userLogin.Log.With().Str("action", "resync channel after too long").Int64("channel_id", channelID).Logger()
+	ctx := log.WithContext(tc.clientCtx)
+	topics, err := tc.main.Store.Topic.GetAll(ctx, channelID)
+	if err != nil {
+		return fmt.Errorf("failed to get topics of channel: %w", err)
+	}
+	var oldestLastMessageID int
+	for _, topicID := range append(topics, 0) {
+		msg, err := tc.main.Bridge.DB.Message.GetLastPartAtOrBeforeTime(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, topicID), time.Now())
+		if err != nil {
+			return fmt.Errorf("failed to get last message of topic %d: %w", topicID, err)
+		} else if msg == nil {
+			continue
+		} else if _, msgID, err := ids.ParseMessageID(msg.ID); err == nil && (oldestLastMessageID == 0 || msgID < oldestLastMessageID) {
+			oldestLastMessageID = msgID
+		}
+	}
+	generalKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0)
+	generalResync := &simplevent.ChatResync{
+		EventMeta: simplevent.EventMeta{
+			Type: bridgev2.RemoteEventChatResync,
+			LogContext: func(c zerolog.Context) zerolog.Context {
+				return c.Str("update", "channel_too_long").Int64("channel_id", channelID)
+			},
+			PortalKey: generalKey,
+		},
+		CheckNeedsBackfillFunc: func(ctx context.Context, latestMessage *database.Message) (bool, error) {
+			return true, nil
+		},
+	}
+	if len(topics) > 0 {
+		generalResync.GetChatInfoFunc = tc.GetChatInfo
+	} else if portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, generalKey); err != nil {
+		return fmt.Errorf("failed to get #General portal: %w", err)
+	} else if portal != nil && portal.Metadata.(*PortalMetadata).IsForumGeneral {
+		generalResync.GetChatInfoFunc = tc.GetChatInfo
+	}
+	if err = resultToError(tc.main.Bridge.QueueRemoteEvent(tc.userLogin, generalResync)); err != nil {
+		return err
+	}
+	if err := tc.syncChannelReadState(ctx, channelID); err != nil {
+		log.Err(err).Msg("Failed to sync channel read state after too long")
+	}
+	if len(topics) == 0 || tc.metadata.IsBot {
+		return nil
+	}
+	peer, _, err := tc.inputPeerForPortalID(ctx, generalKey.ID)
+	if err != nil {
+		log.Err(err).Msg("Failed to get input peer to sync forum topics")
+	} else if err = tc.syncForumTopics(ctx, peer.(*tg.InputPeerChannel), oldestLastMessageID, tgerr.FloodWaitWithMaxDuration(5*time.Second)); err != nil {
+		log.Err(err).Msg("Failed to sync forum topics")
+	}
+	return nil
 }
 
 func (tc *TelegramClient) onDead() {

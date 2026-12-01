@@ -556,17 +556,17 @@ func (tc *TelegramClient) syncNormalDialog(
 		}
 	}
 	if forum != nil && !tc.metadata.IsBot {
-		if err = tc.syncForumTopics(ctx, forum); err != nil {
+		if err = tc.syncForumTopics(ctx, forum.AsInputPeer(), 0); err != nil {
 			log.Err(err).Msg("Failed to sync forum topics")
 		}
 	}
 	return nil
 }
 
-func (tc *TelegramClient) syncForumTopics(ctx context.Context, channel *tg.Channel) error {
+func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPeerChannel, minTopMessage int, floodWaitOpts ...tgerr.FloodWaitOption) error {
 	updateLimit := tc.main.Config.Sync.TopicUpdateLimit
 	createLimit := tc.main.Config.Sync.TopicCreateLimit
-	req := tg.MessagesGetForumTopicsRequest{Peer: channel.AsInputPeer()}
+	req := tg.MessagesGetForumTopicsRequest{Peer: peer}
 	fetched := 0
 	for updateLimit != 0 {
 		req.Limit = 100
@@ -577,12 +577,21 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, channel *tg.Chann
 			retry := true
 			for attempts := 0; retry && attempts < 5; attempts++ {
 				resp, err = tc.client.API().MessagesGetForumTopics(ctx, &req)
-				retry, err = tgerr.FloodWait(ctx, err)
+				retry, err = tgerr.FloodWait(ctx, err, floodWaitOpts...)
 			}
 			return
 		})
 		if err != nil {
 			return fmt.Errorf("failed to get forum topics: %w", err)
+		}
+		var channel *tg.Channel
+		for _, chat := range resp.Chats {
+			if chat.GetID() == peer.ChannelID {
+				channel, _ = chat.(*tg.Channel)
+			}
+		}
+		if channel == nil {
+			return fmt.Errorf("channel %d not found in forum topics response", peer.ChannelID)
 		}
 		fetched += len(resp.Topics)
 		var lastTopic *tg.ForumTopic
@@ -600,6 +609,9 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, channel *tg.Chann
 			updateLimit = subtractLimit(updateLimit, 1)
 			allowCreate := createLimit != 0
 			createLimit = subtractLimit(createLimit, 1)
+			if topic.TopMessage <= minTopMessage {
+				continue
+			}
 			if err = tc.main.Store.Topic.Add(ctx, channel.ID, topic.ID); err != nil {
 				return fmt.Errorf("failed to store topic %d: %w", topic.ID, err)
 			}
@@ -639,7 +651,7 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, channel *tg.Chann
 				return err
 			}
 		}
-		if lastTopic == nil || fetched >= resp.Count {
+		if lastTopic == nil || fetched >= resp.Count || (!resp.OrderByCreateDate && lastTopic.TopMessage <= minTopMessage) {
 			return nil
 		}
 		req.OffsetTopic, req.OffsetID, req.OffsetDate = lastTopic.ID, lastTopic.TopMessage, lastTopic.Date
@@ -661,7 +673,7 @@ func (tc *TelegramClient) syncForumTopicsInBackground(ctx context.Context, chann
 		if channel, err := tc.getSingleChannel(ctx, channelID); err != nil {
 			log.Err(err).Msg("Failed to get channel to sync forum topics")
 		} else if channel.Forum && !channel.Left {
-			if err = tc.syncForumTopics(ctx, channel); err != nil {
+			if err = tc.syncForumTopics(ctx, channel.AsInputPeer(), 0); err != nil {
 				log.Err(err).Msg("Failed to sync forum topics")
 			}
 		}
