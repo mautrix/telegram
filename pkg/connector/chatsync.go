@@ -215,13 +215,11 @@ func (tc *TelegramClient) onDifferenceTooLong(ctx context.Context, date int) err
 		}
 		dialogList := dialogs.GetDialogs()
 		var changedDialogs []*tg.Dialog
-		hasNewer := false
 		for _, rawDialog := range dialogList {
 			dialog, ok := rawDialog.(*tg.Dialog)
 			if !ok || messageDates[ids.MakeMessageID(dialog.Peer, dialog.TopMessage)] < date {
 				continue
 			}
-			hasNewer = true
 			if _, isChannel := dialog.Peer.(*tg.PeerChannel); !isChannel {
 				changedDialogs = append(changedDialogs, dialog)
 			}
@@ -231,11 +229,12 @@ func (tc *TelegramClient) onDifferenceTooLong(ctx context.Context, date int) err
 				log.Err(err).Stringer("peer", dialog.Peer).Msg("Failed to resync dialog")
 			}
 		}
-		if !hasNewer || len(dialogList) == 0 {
+		if len(dialogList) == 0 {
 			return nil
 		}
+		req.OffsetID, req.OffsetDate = getDialogOffset(dialogList, dialogs.GetMessages())
 		cursorPortalID := tc.dialogToPortalKey(dialogList[len(dialogList)-1]).ID
-		if cursorPortalID == prevCursor {
+		if req.OffsetDate < date || cursorPortalID == prevCursor {
 			return nil
 		}
 		prevCursor = cursorPortalID
@@ -243,7 +242,6 @@ func (tc *TelegramClient) onDifferenceTooLong(ctx context.Context, date int) err
 		if err != nil {
 			return fmt.Errorf("failed to get input peer for pagination: %w", err)
 		}
-		req.OffsetID, req.OffsetDate = getDialogOffset(dialogList, dialogs.GetMessages())
 	}
 }
 

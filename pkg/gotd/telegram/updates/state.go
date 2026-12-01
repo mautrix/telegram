@@ -703,19 +703,8 @@ func (s *internalState) getDifference(ctx context.Context) error {
 
 	// The difference is too long, and the specified internalState must be used to refetch updates.
 	case *tg.UpdatesDifferenceTooLong:
-		date, retryDelay := s.date, 5*time.Second
-		for {
-			err := s.waitForDiffTooLong(ctx, date)
-			if err == nil {
-				break
-			} else if ctx.Err() != nil {
-				return err
-			}
-			s.log.Error("OnDiffTooLong failed, retrying", zap.Error(err), zap.Duration("retry_in", retryDelay))
-			if err = s.waitToRetryDifference(ctx, retryDelay); err != nil {
-				return err
-			}
-			retryDelay = min(retryDelay*2, time.Minute)
+		if err := s.waitForDiffTooLong(ctx, s.date); err != nil {
+			return err
 		}
 		if err := s.storage.SetPts(ctx, s.selfID, diff.Pts); err != nil {
 			s.log.Error("SetPts error", zap.Error(err))
