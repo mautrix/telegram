@@ -172,7 +172,7 @@ func (tc *TelegramClient) getSingleChannel(ctx context.Context, id int64) (*tg.C
 	} else if len(chats.GetChats()) == 0 {
 		return nil, fmt.Errorf("failed to get channel info for channel %d", id)
 	} else if channel, ok := chats.GetChats()[0].(*tg.Channel); !ok {
-		return nil, fmt.Errorf("unexpected channel type %T", chats.GetChats()[id])
+		return nil, fmt.Errorf("unexpected channel type %T", chats.GetChats()[0])
 	} else {
 		return channel, nil
 	}
@@ -278,6 +278,8 @@ func (tc *TelegramClient) wrapUserInfo(ctx context.Context, u tg.UserClass, ghos
 		if err != nil {
 			return nil, err
 		}
+	} else if !ok && (!user.Min || user.ApplyMinPhoto || oldMeta.IsMin()) && tc.main.Config.ContactAvatars {
+		avatar = &bridgev2.Avatar{Remove: true}
 	}
 
 	name := tc.main.Config.FormatDisplayname(user.FirstName, user.LastName, primaryUsername(user.Username, user.Usernames), user.Deleted, user.ID)
