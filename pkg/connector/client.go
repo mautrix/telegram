@@ -609,6 +609,11 @@ func (tc *TelegramClient) runInBackground(ctx context.Context) {
 		clear(tc.notifyDefaults)
 		tc.notifyDefaultsRetryAt = time.Time{}
 		tc.notifyDefaultsLock.Unlock()
+		if !tc.metadata.IsBot {
+			for _, scope := range []tg.InputNotifyPeerClass{&tg.InputNotifyUsers{}, &tg.InputNotifyChats{}, &tg.InputNotifyBroadcasts{}} {
+				tc.getNotifyDefaults(ctx, scope)
+			}
+		}
 		tc.clientInitialized.Set()
 		if tc.reactionCapsStale.CompareAndSwap(true, false) {
 			go tc.resendCapabilities(ctx)
