@@ -135,6 +135,10 @@ type TelegramClient struct {
 	topicMembersLock sync.Mutex
 	topicMembers     map[int64]cachedChannelMembers
 
+	notifyDefaultsLock    sync.Mutex
+	notifyDefaults        map[uint32]*tg.PeerNotifySettings
+	notifyDefaultsRetryAt time.Time
+
 	forbiddenSenderChecks *exsync.Map[string, time.Time]
 
 	takeoutLock        sync.Mutex
@@ -215,6 +219,7 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 
 		recentMessageRooms:    exsync.NewRingBuffer[networkid.MessageID, networkid.PortalKey](32),
 		pendingWebPages:       exsync.NewRingBuffer[networkid.MessageID, *tg.Message](32),
+		notifyDefaults:        map[uint32]*tg.PeerNotifySettings{},
 		chatMigrateSender:     exsync.NewMap[int64, bridgev2.EventSender](),
 		forbiddenSenderChecks: exsync.NewMap[string, time.Time](),
 
@@ -635,6 +640,15 @@ func (tc *TelegramClient) Connect(ctx context.Context) {
 func (tc *TelegramClient) runInBackground(ctx context.Context) {
 	log := zerolog.Ctx(ctx)
 	err := tc.client.Run(ctx, func(ctx context.Context) error {
+		tc.notifyDefaultsLock.Lock()
+		clear(tc.notifyDefaults)
+		tc.notifyDefaultsRetryAt = time.Time{}
+		tc.notifyDefaultsLock.Unlock()
+		if !tc.metadata.IsBot {
+			for _, scope := range []tg.InputNotifyPeerClass{&tg.InputNotifyUsers{}, &tg.InputNotifyChats{}, &tg.InputNotifyBroadcasts{}} {
+				tc.getNotifyDefaults(ctx, scope)
+			}
+		}
 		tc.clientInitialized.Set()
 		if tc.reactionCapsStale.CompareAndSwap(true, false) {
 			go tc.resendCapabilities(ctx)

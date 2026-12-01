@@ -1859,27 +1859,52 @@ func (tc *TelegramClient) transferEmojisToMatrix(ctx context.Context, customEmoj
 }
 
 func (tc *TelegramClient) onNotifySettings(ctx context.Context, e tg.Entities, update *tg.UpdateNotifySettings) error {
-	var portalKey networkid.PortalKey
 	switch typedPeer := update.Peer.(type) {
 	case *tg.NotifyPeer:
-		portalKey = tc.makePortalKeyFromPeer(typedPeer.Peer, 0)
+		portalKey := tc.makePortalKeyFromPeer(typedPeer.Peer, 0)
+		var broadcast bool
+		if peerChannel, isChannel := typedPeer.Peer.(*tg.PeerChannel); isChannel {
+			if channel, ok := e.Channels[peerChannel.ChannelID]; ok {
+				broadcast = channel.Broadcast
+			} else if portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey); err != nil {
+				return err
+			} else if portal != nil {
+				broadcast = !portal.Metadata.(*PortalMetadata).IsSuperGroup && !portal.Metadata.(*PortalMetadata).IsCommunity
+			}
+		}
+		return tc.queueMutedUntil(portalKey, tc.getMutedUntil(ctx, notifyScopeForPeer(typedPeer.Peer, broadcast), update.NotifySettings, nil))
 	case *tg.NotifyForumTopic:
-		portalKey = tc.makePortalKeyFromPeer(typedPeer.Peer, typedPeer.TopMsgID)
+		peerChannel, ok := typedPeer.Peer.(*tg.PeerChannel)
+		if !ok {
+			return nil
+		}
+		mutedUntil := tc.getMutedUntil(ctx, &tg.InputNotifyChats{}, update.NotifySettings, tc.getForumMutedUntil(ctx, peerChannel.ChannelID))
+		return tc.queueMutedUntil(tc.makePortalKeyFromPeer(typedPeer.Peer, typedPeer.TopMsgID), mutedUntil)
+	case *tg.NotifyUsers:
+		tc.setNotifyDefaults(&tg.InputNotifyUsers{}, update.NotifySettings)
+	case *tg.NotifyChats:
+		tc.setNotifyDefaults(&tg.InputNotifyChats{}, update.NotifySettings)
+	case *tg.NotifyBroadcasts:
+		tc.setNotifyDefaults(&tg.InputNotifyBroadcasts{}, update.NotifySettings)
 	default:
 		zerolog.Ctx(ctx).Debug().
 			Type("peer_type", update.Peer).
 			Any("peer", update.Peer).
 			Msg("Ignoring unsupported notify settings peer type")
+	}
+	return nil
+}
+
+func (tc *TelegramClient) setNotifyDefaults(scope tg.InputNotifyPeerClass, settings tg.PeerNotifySettings) {
+	tc.notifyDefaultsLock.Lock()
+	tc.notifyDefaults[scope.TypeID()] = &settings
+	tc.notifyDefaultsLock.Unlock()
+}
+
+func (tc *TelegramClient) queueMutedUntil(portalKey networkid.PortalKey, mutedUntil *time.Time) error {
+	if mutedUntil == nil {
 		return nil
 	}
-
-	var mutedUntil *time.Time
-	if mu, ok := update.NotifySettings.GetMuteUntil(); ok {
-		mutedUntil = ptr.Ptr(time.Unix(int64(mu), 0))
-	} else {
-		mutedUntil = &bridgev2.Unmuted
-	}
-
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
 		ChatInfoChange: &bridgev2.ChatInfoChange{
 			ChatInfo: &bridgev2.ChatInfo{
