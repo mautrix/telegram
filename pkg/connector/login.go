@@ -54,34 +54,40 @@ const (
 
 var (
 	ErrInvalidPassword = bridgev2.RespError{
-		ErrCode:    "FI.MAU.TELEGRAM.INVALID_PASSWORD",
-		Err:        "Invalid password",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.TELEGRAM.INVALID_PASSWORD",
+		Err:            "Invalid password",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrPhoneCodeInvalid = bridgev2.RespError{
-		ErrCode:    "FI.MAU.TELEGRAM.PHONE_CODE_INVALID",
-		Err:        "Invalid phone code",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.TELEGRAM.PHONE_CODE_INVALID",
+		Err:            "Invalid phone code",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrSignUpNotSupported = bridgev2.RespError{
-		ErrCode:    "FI.MAU.TELEGRAM.SIGN_UP_NOT_SUPPORTED",
-		Err:        "New account creation is not supported",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.TELEGRAM.SIGN_UP_NOT_SUPPORTED",
+		Err:            "New account creation is not supported",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserAccount,
 	}
 	ErrLoginEmailRequired = bridgev2.RespError{
-		ErrCode:    "FI.MAU.TELEGRAM.LOGIN_EMAIL_REQUIRED",
-		Err:        "Telegram requires setting up a login email, please log in with a QR code instead",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.TELEGRAM.LOGIN_EMAIL_REQUIRED",
+		Err:            "Telegram requires setting up a login email, please log in with a QR code instead",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUnsupported,
 	}
 	ErrPhoneNumberNotProvided = bridgev2.RespError{
-		ErrCode:    "FI.MAU.TELEGRAM.PHONE_NUMBER_NOT_PROVIDED",
-		Err:        "Phone number not provided",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.TELEGRAM.PHONE_NUMBER_NOT_PROVIDED",
+		Err:            "Phone number not provided",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrPasswordNotProvided = bridgev2.RespError{
-		ErrCode:    "FI.MAU.TELEGRAM.PASSWORD_NOT_PROVIDED",
-		Err:        "Password not provided",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.TELEGRAM.PASSWORD_NOT_PROVIDED",
+		Err:            "Password not provided",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrLoginTimedOut = bridgev2.ErrLoginTimedOut.WithMessage("The login process timed out, please start over")
 )
@@ -95,21 +101,35 @@ func loginRespError(ctx context.Context, err error) error {
 	var mapped bridgev2.RespError
 	switch {
 	case tgErr.Code == 420 || strings.HasSuffix(tgErr.Type, "_FLOOD"):
-		mapped = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage(humanise.Error(err)).WithStatus(http.StatusBadRequest))
+		mapped = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage(humanise.Error(err)).WithStatus(http.StatusBadRequest)).
+			WithLoginErrorKind(mautrix.LoginErrorKindRemoteLimit)
 	case tgErr.Code >= 400 && tgErr.Code < 500:
 		statusCode := http.StatusBadRequest
 		if tgErr.Code == http.StatusForbidden {
 			statusCode = http.StatusForbidden
 		}
 		mapped = bridgev2.RespError{
-			ErrCode:    "FI.MAU.TELEGRAM." + tgErr.Type,
-			Err:        humanise.Error(err),
-			StatusCode: statusCode,
+			ErrCode:        "FI.MAU.TELEGRAM." + tgErr.Type,
+			Err:            humanise.Error(err),
+			StatusCode:     statusCode,
+			LoginErrorKind: loginErrorKindForType(tgErr.Type),
 		}
 	default:
 		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("Telegram returned an internal error"))
 	}
 	return mapped.WithInternalError(err)
+}
+
+func loginErrorKindForType(errType string) mautrix.LoginErrorKind {
+	switch errType {
+	case "PHONE_NUMBER_INVALID", "PHONE_CODE_INVALID", "PHONE_CODE_EMPTY", "PHONE_CODE_EXPIRED",
+		"PASSWORD_HASH_INVALID", "ACCESS_TOKEN_INVALID", "ACCESS_TOKEN_EXPIRED":
+		return mautrix.LoginErrorKindUserInput
+	case "PHONE_NUMBER_BANNED", "PHONE_NUMBER_UNOCCUPIED", "USER_DEACTIVATED", "USER_DEACTIVATED_BAN":
+		return mautrix.LoginErrorKindUserAccount
+	default:
+		return ""
+	}
 }
 
 func loginContextError(ctx context.Context) error {
