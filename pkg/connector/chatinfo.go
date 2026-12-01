@@ -442,35 +442,35 @@ func (tc *TelegramClient) getNotifyDefaults(ctx context.Context, scope tg.InputN
 	return settings
 }
 
-func (tc *TelegramClient) getMutedUntil(ctx context.Context, scope tg.InputNotifyPeerClass, settings tg.PeerNotifySettings, parents ...tg.InputNotifyPeerClass) *time.Time {
+func (tc *TelegramClient) getMutedUntil(ctx context.Context, scope tg.InputNotifyPeerClass, settings tg.PeerNotifySettings, parent *time.Time) *time.Time {
 	if tc.metadata.IsBot {
 		return nil
+	} else if mu, ok := settings.GetMuteUntil(); ok {
+		return ptr.Ptr(time.Unix(int64(mu), 0))
+	} else if parent != nil {
+		return parent
+	} else if defaults := tc.getNotifyDefaults(ctx, scope); defaults == nil {
+		return nil
+	} else if mu, ok = defaults.GetMuteUntil(); ok {
+		return ptr.Ptr(time.Unix(int64(mu), 0))
 	}
-	mu, ok := settings.GetMuteUntil()
-	for i := 0; !ok && i < len(parents); i++ {
-		parentSettings, err := tc.client.API().AccountGetNotifySettings(ctx, parents[i])
-		if err != nil {
-			zerolog.Ctx(ctx).Err(err).Msg("Failed to get notification settings")
-			return nil
-		}
-		mu, ok = parentSettings.GetMuteUntil()
+	return &bridgev2.Unmuted
+}
+
+func (tc *TelegramClient) getForumMutedUntil(ctx context.Context, channelID int64) *time.Time {
+	up, err := tc.main.Bridge.DB.UserPortal.Get(ctx, tc.userLogin.UserLogin, tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0))
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to get forum mute")
+		return nil
+	} else if up == nil || up.MutedUntil.IsZero() {
+		return nil
 	}
-	if !ok {
-		defaults := tc.getNotifyDefaults(ctx, scope)
-		if defaults == nil {
-			return nil
-		}
-		mu, ok = defaults.GetMuteUntil()
-	}
-	if !ok {
-		return &bridgev2.Unmuted
-	}
-	return ptr.Ptr(time.Unix(int64(mu), 0))
+	return &up.MutedUntil
 }
 
 func (tc *TelegramClient) fillUserLocalMeta(ctx context.Context, info *bridgev2.ChatInfo, dialog userLocalDialog, scope tg.InputNotifyPeerClass) {
 	info.UserLocal = &bridgev2.UserLocalPortalInfo{
-		MutedUntil: tc.getMutedUntil(ctx, scope, dialog.GetNotifySettings()),
+		MutedUntil: tc.getMutedUntil(ctx, scope, dialog.GetNotifySettings(), nil),
 	}
 	if dialog.GetPinned() {
 		info.UserLocal.Tag = ptr.Ptr(event.RoomTagFavourite)
@@ -513,7 +513,7 @@ func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portalID network
 			scope = &tg.InputNotifyBroadcasts{}
 		}
 		info.UserLocal = &bridgev2.UserLocalPortalInfo{
-			MutedUntil: tc.getMutedUntil(ctx, scope, rfc.GetNotifySettings()),
+			MutedUntil: tc.getMutedUntil(ctx, scope, rfc.GetNotifySettings(), nil),
 		}
 		if reactions, ok := rfc.GetAvailableReactions(); ok {
 			switch typedReactions := reactions.(type) {
@@ -700,12 +700,9 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 		info, err := tc.getDMChatInfo(id)
 		if err != nil {
 			return nil, err
-		}
-		if inputPeer, _, err := tc.inputPeerForPortalID(ctx, portal.ID); err != nil {
-			zerolog.Ctx(ctx).Err(err).Msg("Failed to get input peer to get notification settings")
-		} else {
+		} else if portal.MXID == "" {
 			info.UserLocal = &bridgev2.UserLocalPortalInfo{
-				MutedUntil: tc.getMutedUntil(ctx, &tg.InputNotifyUsers{}, tg.PeerNotifySettings{}, &tg.InputNotifyPeer{Peer: inputPeer}),
+				MutedUntil: tc.getMutedUntil(ctx, &tg.InputNotifyUsers{}, tg.PeerNotifySettings{}, nil),
 			}
 		}
 		return info, nil
@@ -743,7 +740,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 			}
 			tc.overrideChatInfoWithTopic(info, topic)
 			info.UserLocal = &bridgev2.UserLocalPortalInfo{
-				MutedUntil: tc.getMutedUntil(ctx, &tg.InputNotifyChats{}, topic.NotifySettings, &tg.InputNotifyPeer{Peer: channel.AsInputPeer()}),
+				MutedUntil: tc.getMutedUntil(ctx, &tg.InputNotifyChats{}, topic.NotifySettings, tc.getForumMutedUntil(ctx, id)),
 			}
 			err = tc.fillTopicMembers(ctx, id, mfm, info.Members)
 			if err != nil {
