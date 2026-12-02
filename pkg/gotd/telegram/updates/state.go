@@ -565,7 +565,11 @@ func retryDifference[T any](
 		} else {
 			dur = retryDelay
 			retryDelay = min(retryDelay*2, time.Minute)
-			log.Error("Failed to get difference, retrying",
+			level := zap.ErrorLevel
+			if errors.Is(err, context.Canceled) {
+				level = zap.WarnLevel
+			}
+			log.Log(level, "Failed to get difference, retrying",
 				zap.Error(err),
 				zap.Duration("retry_in", dur),
 				zap.Time("failing_since", failingSince),
