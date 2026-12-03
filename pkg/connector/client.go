@@ -436,7 +436,9 @@ func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
 	peer, _, err := tc.inputPeerForPortalID(ctx, generalKey.ID)
 	if err != nil {
 		log.Err(err).Msg("Failed to get input peer to sync forum topics")
-	} else if err = tc.syncForumTopics(ctx, peer.(*tg.InputPeerChannel), oldestLastMessageID, tgerr.FloodWaitWithMaxDuration(5*time.Second)); err != nil {
+	} else if err = tc.syncForumTopics(ctx, peer.(*tg.InputPeerChannel), oldestLastMessageID, tgerr.FloodWaitWithMaxDuration(5*time.Second)); tgerr.Is(err, "CHANNEL_FORUM_MISSING") {
+		log.Debug().Msg("Channel is no longer a forum, not syncing topics")
+	} else if err != nil {
 		log.Err(err).Msg("Failed to sync forum topics")
 	}
 	return nil
