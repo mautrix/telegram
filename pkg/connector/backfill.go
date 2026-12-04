@@ -320,18 +320,27 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 			continue
 		}
 
-		message, ok := msg.(*tg.Message)
+		baseMsg, ok := msg.(baseTGMessage)
 		if !ok {
 			log.Debug().Str("type", msg.TypeName()).Msg("skipping backfilling unsupported message type")
 			continue
 		}
 
-		sender := tc.getEventSender(message, !portal.Metadata.(*PortalMetadata).IsSuperGroup)
+		sender := tc.getEventSender(baseMsg, !portal.Metadata.(*PortalMetadata).IsSuperGroup)
 		intent, ok := portal.GetIntentFor(ctx, sender, tc.userLogin, bridgev2.RemoteEventBackfill)
 		if !ok {
 			continue
 		}
-		converted, err := tc.convertToMatrix(ctx, portal, intent, message)
+		var converted *bridgev2.ConvertedMessage
+		switch message := msg.(type) {
+		case *tg.Message:
+			converted, err = tc.convertToMatrix(ctx, portal, intent, message)
+		case *tg.MessageService:
+			converted, err = tc.convertServiceToMatrix(ctx, portal, intent, message)
+		default:
+			log.Debug().Str("type", msg.TypeName()).Msg("skipping backfilling unsupported message type")
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -339,13 +348,13 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 		backfillMessage := bridgev2.BackfillMessage{
 			ConvertedMessage: converted,
 			Sender:           sender,
-			ID:               ids.GetMessageIDFromMessage(message),
-			Timestamp:        time.Unix(int64(message.Date), 0),
-			StreamOrder:      int64(message.GetID()),
+			ID:               ids.GetMessageIDFromMessage(baseMsg),
+			Timestamp:        time.Unix(int64(baseMsg.GetDate()), 0),
+			StreamOrder:      int64(baseMsg.GetID()),
 		}
 
-		if reactions, ok := message.GetReactions(); ok {
-			reactionsList, _, customEmojis, err := tc.computeReactionsList(ctx, message.PeerID, message.ID, reactions)
+		if reactions, ok := baseMsg.GetReactions(); ok {
+			reactionsList, _, customEmojis, err := tc.computeReactionsList(ctx, baseMsg.GetPeerID(), baseMsg.GetID(), reactions)
 			if err != nil {
 				log.Err(err).Msg("Failed to get reactions for backfill message")
 			}

@@ -38,7 +38,6 @@ import (
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
-	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-telegram/pkg/connector/emojis"
 	"go.mau.fi/mautrix-telegram/pkg/connector/ids"
@@ -771,28 +770,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 			})
 			return resultToError(res)
 		case *tg.PeerUser:
-			var mxc id.ContentURIString
-			if emojiID, ok := action.GetIconEmojiID(); ok {
-				customEmojis, err := tc.transferEmojisToMatrix(ctx, []int64{emojiID})
-				if err != nil {
-					return fmt.Errorf("failed to transfer custom emojis for topic create: %w", err)
-				}
-				for _, emoji := range customEmojis {
-					mxc = emoji.EmojiURI
-					break
-				}
-			}
-			content := &event.MessageEventContent{
-				MsgType: event.MsgNotice,
-				Body:    fmt.Sprintf("Created topic %q", action.GetTitle()),
-			}
-			if mxc != "" {
-				content.FormattedBody = fmt.Sprintf(
-					`Created topic <img data-mx-emoticon src="%s" height="32" width="32" alt="" /> %q`,
-					mxc, html.EscapeString(action.GetTitle()),
-				)
-			}
-			return tc.queueFormattedServiceNotice(eventMeta, msg, content)
+			return tc.handleServiceMessageWithConverter(eventMeta, msg)
 		default:
 			log.Warn().Type("peer_type", peer).Msg("ignoring topic create for non-channel/user peer")
 			return nil
@@ -825,67 +803,19 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 			GetChatInfoFunc: tc.GetChatInfo,
 		})
 		return resultToError(res)
-	case *tg.MessageActionContactSignUp:
-		return tc.queueServiceNotice(eventMeta, msg, "Joined Telegram")
-	case *tg.MessageActionScreenshotTaken:
-		return tc.queueServiceNotice(eventMeta, msg, "Took a screenshot")
-	case *tg.MessageActionCustomAction:
-		return tc.queueServiceNotice(eventMeta, msg, action.Message)
-	case *tg.MessageActionBoostApply:
-		if action.Boosts > 1 {
-			return tc.queueServiceNotice(eventMeta, msg, fmt.Sprintf("Boosted the group %d times", action.Boosts))
-		}
-		return tc.queueServiceNotice(eventMeta, msg, "Boosted the group")
-	case *tg.MessageActionSetChatTheme:
-		body := "Changed the chat theme"
-		if theme, ok := action.Theme.(*tg.ChatTheme); ok && theme.Emoticon == "" {
-			body = "Disabled the chat theme"
-		} else if ok {
-			body = fmt.Sprintf("Changed the chat theme to %s", theme.Emoticon)
-		}
-		return tc.queueServiceNotice(eventMeta, msg, body)
-	case *tg.MessageActionSetChatWallPaper:
-		return tc.queueServiceNotice(eventMeta, msg, "Set a new wallpaper for this chat")
-	case *tg.MessageActionGiftPremium:
-		return tc.queueServiceNotice(eventMeta, msg, withGiftMessage("Sent a gift: "+premiumMonthsText(action.Days), action.Message))
-	case *tg.MessageActionGiftCode:
-		return tc.queueServiceNotice(eventMeta, msg, withGiftMessage("Sent a gift: "+premiumMonthsText(action.Days), action.Message))
-	case *tg.MessageActionGiftStars:
-		return tc.queueServiceNotice(eventMeta, msg, "Sent a gift: "+starsText(int(action.Stars)))
-	case *tg.MessageActionStarGift:
-		body := "Sent a gift"
-		switch gift := action.Gift.(type) {
-		case *tg.StarGift:
-			body = "Sent a gift for " + starsText(int(gift.Stars))
-			if gift.Title != "" {
-				body += ": " + gift.Title
-			}
-		case *tg.StarGiftUnique:
-			body = fmt.Sprintf("Sent a unique collectible item: %s #%d", gift.Title, gift.Num)
-		}
-		return tc.queueServiceNotice(eventMeta, msg, withGiftMessage(body, action.Message))
-	case *tg.MessageActionStarGiftUnique:
-		body := "Unique collectible"
-		if action.Upgrade {
-			body = "Turned the gift into a unique collectible"
-		} else if resale, ok := action.GetResaleAmount(); ok {
-			body = "Sent a gift"
-			if stars, ok := resale.(*tg.StarsAmount); ok {
-				body = "Sent a gift for " + starsText(int(stars.Amount))
-			}
-		} else if action.Transferred {
-			body = "Transferred a gift"
-		}
-		if gift, ok := action.Gift.(*tg.StarGiftUnique); ok {
-			body += fmt.Sprintf(": %s #%d", gift.Title, gift.Num)
-		}
-		return tc.queueServiceNotice(eventMeta, msg, body)
 	default:
-		log.Warn().
-			Type("action_type", action).
-			Msg("ignoring unknown action type")
-		return nil
+		return tc.handleServiceMessageWithConverter(eventMeta, msg)
 	}
+}
+
+func (tc *TelegramClient) handleServiceMessageWithConverter(eventMeta simplevent.EventMeta, msg *tg.MessageService) error {
+	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[*tg.MessageService]{
+		EventMeta:          eventMeta.WithType(bridgev2.RemoteEventMessage),
+		ID:                 ids.GetMessageIDFromMessage(msg),
+		Data:               msg,
+		ConvertMessageFunc: tc.convertServiceToMatrix,
+	})
+	return resultToError(res)
 }
 
 var monthsPluralizer = exfmt.Pluralizable("month")
@@ -901,26 +831,6 @@ func withGiftMessage(body string, message tg.TextWithEntities) string {
 		return body
 	}
 	return body + "\n\n" + message.Text
-}
-
-func (tc *TelegramClient) queueServiceNotice(eventMeta simplevent.EventMeta, msg *tg.MessageService, body string) error {
-	return tc.queueFormattedServiceNotice(eventMeta, msg, &event.MessageEventContent{MsgType: event.MsgNotice, Body: body})
-}
-
-func (tc *TelegramClient) queueFormattedServiceNotice(eventMeta simplevent.EventMeta, msg *tg.MessageService, content *event.MessageEventContent) error {
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[any]{
-		EventMeta: eventMeta.WithType(bridgev2.RemoteEventMessage),
-		ID:        ids.GetMessageIDFromMessage(msg),
-		ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data any) (*bridgev2.ConvertedMessage, error) {
-			return &bridgev2.ConvertedMessage{
-				Parts: []*bridgev2.ConvertedMessagePart{{
-					Type:    event.EventMessage,
-					Content: content,
-				}},
-			}, nil
-		},
-	})
-	return resultToError(res)
 }
 
 func (tc *TelegramClient) migrateChat(ctx context.Context, oldPortalKey, newPortalKey networkid.PortalKey) error {
@@ -981,18 +891,28 @@ func (tc *TelegramClient) migrateChat(ctx context.Context, oldPortalKey, newPort
 	return nil
 }
 
-type eventSenderable interface {
+type baseTGMessage interface {
+	tg.MessageClass
 	GetOut() bool
 	GetFromID() (tg.PeerClass, bool)
 	GetPeerID() tg.PeerClass
+	GetReplyTo() (tg.MessageReplyHeaderClass, bool)
+	GetTTLPeriod() (int, bool)
+	GetDate() int
+	GetReactions() (value tg.MessageReactions, ok bool)
 }
 
+var (
+	_ baseTGMessage = (*tg.Message)(nil)
+	_ baseTGMessage = (*tg.MessageService)(nil)
+)
+
 type extendedEventSenderable interface {
-	eventSenderable
+	baseTGMessage
 	GetGuestchatViaFrom() (value tg.PeerClass, ok bool)
 }
 
-func (tc *TelegramClient) getEventSender(msg eventSenderable, isBroadcastChannel bool) bridgev2.EventSender {
+func (tc *TelegramClient) getEventSender(msg baseTGMessage, isBroadcastChannel bool) bridgev2.EventSender {
 	if isBroadcastChannel && msg.GetPeerID().TypeID() == tg.PeerChannelTypeID {
 		// Always send as the channel in broadcast channels. We set a
 		// per-message profile to indicate the actual user it was from.
