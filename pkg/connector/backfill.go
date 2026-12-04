@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/exmaps"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -189,6 +190,7 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 		}
 	}
 	var messages []tg.MessageClass
+	dedupMessageIDs := make(exmaps.Set[int])
 	requestCount := 0
 	for limit > 0 {
 		requestCount++
@@ -233,17 +235,49 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 			}
 			return nil, err
 		}
-		newMessages := resp.GetMessages()
-		if messages == nil {
-			messages = newMessages
-		} else {
-			messages = append(messages, resp.GetMessages()...)
-		}
-		if len(newMessages) < chunkLimit || !fetchParams.Forward {
+		if !fetchParams.Forward {
+			messages = resp.GetMessages()
 			break
 		}
-		limit -= len(newMessages)
-		offsetID = newMessages[len(newMessages)-1].GetID()
+		newMessages := resp.GetMessages()
+		var duplicateIDs []int
+		lowestID := 0
+		lowestIdx := -1
+		// TODO remove all this after figuring out why topic message fetches return duplicates sometimes
+		for i, msg := range newMessages {
+			msgID := msg.GetID()
+			if !dedupMessageIDs.Add(msgID) {
+				duplicateIDs = append(duplicateIDs, msgID)
+				continue
+			}
+			messages = append(messages, msg)
+			if lowestIdx == -1 || msgID < lowestID {
+				lowestID = msgID
+				lowestIdx = i
+			}
+		}
+		if lowestIdx != len(newMessages)-1 {
+			log.Warn().
+				Int("offset_id", offsetID).
+				Int("chunk_size", len(newMessages)).
+				Int("lowest_id", lowestID).
+				Int("lowest_idx", lowestIdx).
+				Msg("Lowest message ID in backfill chunk is not the last message")
+		}
+		if len(duplicateIDs) > 0 {
+			log.Warn().
+				Int("offset_id", offsetID).
+				Int("chunk_size", len(newMessages)).
+				Ints("duplicate_message_ids", duplicateIDs).
+				Msg("Dropped messages already fetched in an earlier backfill chunk")
+		}
+		if len(newMessages) < chunkLimit {
+			break
+		} else if lowestIdx == -1 {
+			return nil, fmt.Errorf("forward backfill chunk at offset %d only contained already fetched messages", offsetID)
+		}
+		limit -= len(newMessages) - len(duplicateIDs)
+		offsetID = lowestID
 		if takeoutID == 0 {
 			waitTime := time.Duration(min(requestCount*2, 15)) * time.Second
 			log.Debug().
