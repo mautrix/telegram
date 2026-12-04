@@ -243,6 +243,7 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 		var duplicateIDs []int
 		lowestID := 0
 		lowestIdx := -1
+		// TODO remove all this after figuring out why topic message fetches return duplicates sometimes
 		for i, msg := range newMessages {
 			msgID := msg.GetID()
 			if !dedupMessageIDs.Add(msgID) {
