@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/exfmt"
 	"go.mau.fi/util/exmime"
 	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/bridgev2"
@@ -399,6 +400,94 @@ func (tc *TelegramClient) convertServiceToMatrix(
 			body += fmt.Sprintf(": %s #%d", gift.Title, gift.Num)
 		}
 		cm = wrapTextInConvertedContent(body)
+	case *tg.MessageActionPhoneCall:
+		var body strings.Builder
+		if action.Video {
+			body.WriteString("Video call ")
+		} else {
+			body.WriteString("Call ")
+		}
+		unknown := false
+		switch action.Reason.(type) {
+		case *tg.PhoneCallDiscardReasonMissed:
+			body.WriteString("missed")
+		case *tg.PhoneCallDiscardReasonDisconnect:
+			body.WriteString("disconnected")
+		case *tg.PhoneCallDiscardReasonHangup, nil:
+			body.WriteString("ended")
+		case *tg.PhoneCallDiscardReasonBusy:
+			body.WriteString("rejected")
+		default:
+			unknown = true
+			zerolog.Ctx(ctx).Warn().Stringer("end_reason", action.Reason).Msg("Unknown call end reason")
+		}
+
+		if action.Duration > 0 {
+			body.WriteString(" (")
+			body.WriteString(exfmt.Duration(time.Duration(action.Duration) * time.Second))
+			body.WriteString(")")
+		}
+		if !unknown {
+			cm = wrapTextInConvertedContent(body.String())
+		}
+	case *tg.MessageActionGroupCall:
+		var body string
+		if action.Duration == 0 {
+			body = "Started a video chat"
+		} else {
+			body = fmt.Sprintf("Ended the video chat (%s)", exfmt.Duration(time.Duration(action.Duration)*time.Second))
+		}
+		cm = wrapConvertedContent(&event.MessageEventContent{
+			MsgType: event.MsgNotice,
+			Body:    body,
+			BeeperActionMessage: &event.BeeperActionMessage{
+				Type:     event.BeeperActionMessageCall,
+				CallType: event.BeeperActionMessageCallTypeVideo,
+			},
+		})
+	case *tg.MessageActionInviteToGroupCall:
+		var body, formatted strings.Builder
+		var mentions event.Mentions
+		body.WriteString("Invited ")
+		formatted.WriteString("Invited ")
+		for i, userID := range action.Users {
+			if i > 0 {
+				body.WriteString(", ")
+				formatted.WriteString(", ")
+			}
+
+			if ghost, err := tc.main.Bridge.GetGhostByID(ctx, ids.MakeUserID(userID)); err != nil {
+				return nil, err
+			} else {
+				name := ghost.Name
+				if username, err := tc.main.Store.Username.Get(ctx, ids.PeerTypeUser, userID); err == nil && username != "" {
+					name = "@" + username
+				}
+
+				mentions.UserIDs = append(mentions.UserIDs, ghost.Intent.GetMXID())
+				body.WriteString(name)
+				formatted.WriteString(fmt.Sprintf(`<a href="%s">%s</a>`, ghost.Intent.GetMXID().URI().MatrixToURL(), html.EscapeString(name)))
+			}
+		}
+		body.WriteString(" to the video chat")
+		formatted.WriteString(" to the video chat")
+		cm = wrapConvertedContent(&event.MessageEventContent{
+			MsgType:       event.MsgNotice,
+			Body:          body.String(),
+			Format:        event.FormatHTML,
+			FormattedBody: formatted.String(),
+			Mentions:      &mentions,
+		})
+	case *tg.MessageActionGroupCallScheduled:
+		start := time.Unix(int64(action.ScheduleDate), 0)
+		cm = wrapConvertedContent(&event.MessageEventContent{
+			MsgType: event.MsgNotice,
+			Body:    fmt.Sprintf("Video chat scheduled for %s", start.Format("Jan 2, 15:04")),
+			BeeperActionMessage: &event.BeeperActionMessage{
+				Type:     "call_scheduled",
+				CallType: event.BeeperActionMessageCallTypeVideo,
+			},
+		})
 	}
 	if cm == nil {
 		zerolog.Ctx(ctx).Debug().Str("action_type", msg.Action.TypeName()).Msg("Unsupported service message")
