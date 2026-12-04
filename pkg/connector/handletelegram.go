@@ -327,6 +327,11 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 
 		topicID := tc.getTopicID(ctx, msg.PeerID, msg.ReplyTo)
 		portalKey := tc.makePortalKeyFromPeer(msg.PeerID, topicID)
+		if user, ok := msg.PeerID.(*tg.PeerUser); ok && topicID > 0 {
+			// The first message in a topic of a chat with a bot since the client started: the bot's other
+			// topics get their portals too, not only when a message arrives in each.
+			tc.syncBotTopicsOnce(ctx, user.UserID)
+		}
 		msgID := ids.GetMessageIDFromMessage(msg)
 		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[*tg.Message]{
 			EventMeta: simplevent.EventMeta{
@@ -374,8 +379,9 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 
 func (tc *TelegramClient) getTopicID(ctx context.Context, peerID tg.PeerClass, rawReplyTo tg.MessageReplyHeaderClass) int {
 	topicID := rawGetTopicID(rawReplyTo)
-	if topicID != 0 {
-		channelPeer, _ := peerID.(*tg.PeerChannel)
+	// The topic store lists the topics of a forum channel. A topic of a private chat with a bot is its own
+	// portal too, but there is no channel to list it under.
+	if channelPeer, ok := peerID.(*tg.PeerChannel); ok && topicID != 0 {
 		err := tc.main.Store.Topic.Add(ctx, channelPeer.GetChannelID(), topicID)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to save topic ID")
@@ -1689,7 +1695,7 @@ func (tc *TelegramClient) inputPeerForPortalID(ctx context.Context, portalID net
 		if accessHash, err := tc.ScopedStore.GetAccessHash(ctx, ids.PeerTypeUser, id); err != nil {
 			return nil, 0, fmt.Errorf("failed to get user access hash for %d: %w", id, err)
 		} else {
-			return &tg.InputPeerUser{UserID: id, AccessHash: accessHash}, 0, nil
+			return &tg.InputPeerUser{UserID: id, AccessHash: accessHash}, topicID, nil
 		}
 	case ids.PeerTypeChat:
 		return &tg.InputPeerChat{ChatID: id}, 0, nil

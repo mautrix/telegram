@@ -113,8 +113,11 @@ type TelegramClient struct {
 	reactionCapsStale         atomic.Bool
 
 	recentMessageRooms *exsync.RingBuffer[networkid.MessageID, networkid.PortalKey]
-	pendingWebPages    *exsync.RingBuffer[networkid.MessageID, *tg.Message]
-	chatMigrateSender  *exsync.Map[int64, bridgev2.EventSender]
+	// Bots whose topics were synced since the client started: a private chat with a bot that has topics
+	// enabled gets a portal for each topic (bottopics.go).
+	botTopicsSynced   *exsync.Set[int64]
+	pendingWebPages   *exsync.RingBuffer[networkid.MessageID, *tg.Message]
+	chatMigrateSender *exsync.Map[int64, bridgev2.EventSender]
 
 	telegramFmtParams *telegramfmt.FormatParams
 	matrixParser      *matrixfmt.HTMLParser
@@ -218,6 +221,7 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		stickerPacksByID:   map[int64]*stickerPackCache{},
 
 		recentMessageRooms:    exsync.NewRingBuffer[networkid.MessageID, networkid.PortalKey](32),
+		botTopicsSynced:       exsync.NewSet[int64](),
 		pendingWebPages:       exsync.NewRingBuffer[networkid.MessageID, *tg.Message](32),
 		notifyDefaults:        map[uint32]*tg.PeerNotifySettings{},
 		chatMigrateSender:     exsync.NewMap[int64, bridgev2.EventSender](),

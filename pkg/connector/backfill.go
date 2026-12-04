@@ -325,6 +325,11 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 			log.Debug().Str("type", msg.TypeName()).Msg("skipping backfilling unsupported message type")
 			continue
 		}
+		if inTopicOfPrivateChat(peer, topicID, message) {
+			// The history of a private chat with a bot that has topics holds the messages of every topic:
+			// those go to the topic's own portal, which fetches them itself.
+			continue
+		}
 
 		sender := tc.getEventSender(message, !portal.Metadata.(*PortalMetadata).IsSuperGroup)
 		intent, ok := portal.GetIntentFor(ctx, sender, tc.userLogin, bridgev2.RemoteEventBackfill)
@@ -428,4 +433,11 @@ func (tc *TelegramClient) GetBackfillMaxBatchCount(ctx context.Context, portal *
 		log.Error().Str("peer_type", string(peerType)).Msg("unknown peer type")
 		return 0
 	}
+}
+
+// inTopicOfPrivateChat says whether a message of a private chat's history belongs to one of its topics while
+// the portal being filled is the private chat itself.
+func inTopicOfPrivateChat(peer tg.InputPeerClass, topicID int, message *tg.Message) bool {
+	_, isUser := peer.(*tg.InputPeerUser)
+	return isUser && topicID == 0 && rawGetTopicID(message.ReplyTo) != 0
 }

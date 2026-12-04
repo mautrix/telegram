@@ -697,6 +697,9 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 
 	switch peerType {
 	case ids.PeerTypeUser:
+		if topicID > 0 {
+			return tc.getBotTopicChatInfo(ctx, id, topicID)
+		}
 		info, err := tc.getDMChatInfo(id)
 		if err != nil {
 			return nil, err
@@ -772,6 +775,53 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 	default:
 		return nil, fmt.Errorf("unsupported peer type %s", peerType)
 	}
+}
+
+// getBotTopicChatInfo is the info of a topic in a private chat with a bot that has topics enabled: the
+// private chat's info, named after the topic and the bot.
+func (tc *TelegramClient) getBotTopicChatInfo(ctx context.Context, userID int64, topicID int) (*bridgev2.ChatInfo, error) {
+	accessHash, err := tc.ScopedStore.GetAccessHash(ctx, ids.PeerTypeUser, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get user access hash: %w", err)
+	}
+	resp, err := APICallWithUpdates(ctx, tc, func() (*tg.MessagesForumTopics, error) {
+		return tc.client.API().MessagesGetForumTopicsByID(ctx, &tg.MessagesGetForumTopicsByIDRequest{
+			Peer:   &tg.InputPeerUser{UserID: userID, AccessHash: accessHash},
+			Topics: []int{topicID},
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	var topic *tg.ForumTopic
+	for _, tp := range resp.GetTopics() {
+		if typed, ok := tp.(*tg.ForumTopic); ok && typed.GetID() == topicID {
+			topic = typed
+			break
+		}
+	}
+	if topic == nil {
+		return nil, fmt.Errorf("topic ID %d not found in the topics of user %d", topicID, userID)
+	}
+	info, err := tc.getDMChatInfo(userID)
+	if err != nil {
+		return nil, err
+	}
+	info.Name = ptr.Ptr(topic.Title + " - " + tc.botTopicChatName(ctx, userID, resp.GetUsers()))
+	return info, nil
+}
+
+// botTopicChatName is the name of the bot whose private chat has a topic, for the topic portal's name.
+func (tc *TelegramClient) botTopicChatName(ctx context.Context, userID int64, users []tg.UserClass) string {
+	for _, u := range users {
+		if user, ok := u.(*tg.User); ok && user.ID == userID {
+			return tc.main.Config.FormatDisplayname(user.FirstName, user.LastName, user.Username, user.Deleted, user.ID)
+		}
+	}
+	if ghost, err := tc.main.Bridge.GetGhostByID(ctx, ids.MakeUserID(userID)); err == nil && ghost.Name != "" {
+		return ghost.Name
+	}
+	return fmt.Sprintf("%d", userID)
 }
 
 func getTopicInfoFromResponse(resp *tg.MessagesForumTopics, channelID int64, topicID int) (channel *tg.Channel, topic *tg.ForumTopic, err error) {

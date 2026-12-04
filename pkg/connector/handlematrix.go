@@ -1443,6 +1443,11 @@ func (tc *TelegramClient) HandleMatrixDeleteChat(ctx context.Context, chat *brid
 	}
 	switch peerType {
 	case ids.PeerTypeUser:
+		if topicID > 0 {
+			// Deleting the history of the private chat would delete every topic of it.
+			return wrapUnsupportedError(errors.New("deleting a topic of a private chat is not supported")).
+				WithMessage("deleting a topic of a private chat is not supported")
+		}
 		accessHash, err := tc.ScopedStore.GetAccessHash(ctx, peerType, id)
 		if err != nil {
 			return err

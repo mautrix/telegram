@@ -401,6 +401,10 @@ func (tc *TelegramClient) syncNormalDialog(
 			if err != nil {
 				return fmt.Errorf("failed to get dm info for %d: %w", peer.UserID, err)
 			}
+			if user.BotForumView && allowCreate {
+				// Each topic of a chat with a bot that has topics enabled is a portal of its own.
+				defer tc.syncBotTopicsOnce(ctx, peer.UserID)
+			}
 		default:
 			log.Debug().
 				Int64("user_id", peer.UserID).

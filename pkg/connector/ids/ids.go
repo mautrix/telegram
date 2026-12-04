@@ -197,12 +197,21 @@ func MakeTopicPortalID(channelID int64, topicID int) networkid.PortalID {
 	return networkid.PortalID(fmt.Sprintf("%s:%d:%d", PeerTypeChannel, channelID, topicID))
 }
 
+// MakeBotTopicPortalID is the portal ID of a topic in a private chat with a bot that has topics enabled
+// (threaded mode). Each topic is its own portal, like a forum topic.
+func MakeBotTopicPortalID(userID int64, topicID int) networkid.PortalID {
+	return networkid.PortalID(fmt.Sprintf("%s:%d:%d", PeerTypeUser, userID, topicID))
+}
+
 func InternalMakePortalKey(pt PeerType, chatID int64, topicID int, receiver networkid.UserLoginID) networkid.PortalKey {
 	portalKey := networkid.PortalKey{
 		ID: MakePortalID(pt, chatID),
 	}
 	if pt == PeerTypeUser || pt == PeerTypeChat {
 		portalKey.Receiver = receiver
+		if pt == PeerTypeUser && topicID > 0 {
+			portalKey.ID = MakeBotTopicPortalID(chatID, topicID)
+		}
 	} else if topicID != 0 {
 		portalKey.ID = MakeTopicPortalID(chatID, topicID)
 	}
@@ -226,7 +235,7 @@ func ParsePortalID(portalID networkid.PortalID) (pt PeerType, id int64, topicID 
 	parts := strings.Split(string(portalID), ":")
 	pt = PeerType(parts[0])
 	id, err = strconv.ParseInt(parts[1], 10, 64)
-	if len(parts) == 3 && err == nil && pt == PeerTypeChannel {
+	if len(parts) == 3 && err == nil && (pt == PeerTypeChannel || pt == PeerTypeUser) {
 		topicID, err = strconv.Atoi(parts[2])
 	}
 	return

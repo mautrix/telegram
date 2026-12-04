@@ -338,8 +338,9 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 			feat.File = viewLimitedFileCaps(feat.File)
 			feat.EditMaxAge = ptr.Ptr(jsontime.S(EditMaxAge))
 		}
-		feat.DeleteChat = true
-		feat.DeleteChatForEveryone = true
+		// A topic of a chat with a bot is part of that chat: deleting it would delete the whole chat.
+		feat.DeleteChat = topicID == 0
+		feat.DeleteChatForEveryone = topicID == 0
 		feat.State = event.StateFeatureMap{
 			event.StateBeeperDisappearingTimer.Type: {Level: event.CapLevelFullySupported},
 		}
