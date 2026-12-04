@@ -189,6 +189,7 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 		}
 	}
 	var messages []tg.MessageClass
+	seenMessageIDs := make(map[int]struct{})
 	requestCount := 0
 	for limit > 0 {
 		requestCount++
@@ -234,16 +235,32 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 			return nil, err
 		}
 		newMessages := resp.GetMessages()
-		if messages == nil {
-			messages = newMessages
-		} else {
-			messages = append(messages, resp.GetMessages()...)
+		var duplicateIDs []int
+		lowestID := 0
+		for _, msg := range newMessages {
+			msgID := msg.GetID()
+			if _, seen := seenMessageIDs[msgID]; seen {
+				duplicateIDs = append(duplicateIDs, msgID)
+				continue
+			}
+			seenMessageIDs[msgID] = struct{}{}
+			messages = append(messages, msg)
+			if lowestID == 0 || msgID < lowestID {
+				lowestID = msgID
+			}
 		}
-		if len(newMessages) < chunkLimit || !fetchParams.Forward {
+		if len(duplicateIDs) > 0 {
+			log.Warn().
+				Int("offset_id", offsetID).
+				Int("chunk_size", len(newMessages)).
+				Ints("duplicate_message_ids", duplicateIDs).
+				Msg("Dropped messages already fetched in an earlier backfill chunk")
+		}
+		if len(newMessages) < chunkLimit || !fetchParams.Forward || lowestID == 0 {
 			break
 		}
-		limit -= len(newMessages)
-		offsetID = newMessages[len(newMessages)-1].GetID()
+		limit -= len(newMessages) - len(duplicateIDs)
+		offsetID = lowestID
 		if takeoutID == 0 {
 			waitTime := time.Duration(min(requestCount*2, 15)) * time.Second
 			log.Debug().
