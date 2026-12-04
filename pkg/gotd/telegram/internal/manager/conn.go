@@ -203,7 +203,16 @@ func (c *Conn) Invoke(ctx context.Context, input bin.Encoder, output bin.Decoder
 		Query: q,
 	})
 
-	return c.proto.Invoke(ctx, req, output)
+	err := c.proto.Invoke(ctx, req, output)
+	if tgerr.Is(err, "CONNECTION_NOT_INITED", tg.ErrConnectionLayerInvalid) {
+		c.log.Warn("Server lost connection initialization, resending request with initConnection", zap.Error(err))
+		req = c.wrapRequest(&tg.InvokeWithLayerRequest{
+			Layer: tg.Layer,
+			Query: c.initConnectionRequest(q),
+		})
+		err = c.proto.Invoke(ctx, req, output)
+	}
+	return err
 }
 
 // OnMessage implements mtproto.Handler.
@@ -229,10 +238,8 @@ func (c *Conn) wrapRequest(req bin.Object) bin.Object {
 	return req
 }
 
-func (c *Conn) init(ctx context.Context) error {
-	c.log.Debug("Initializing")
-
-	q := c.wrapRequest(&tg.InitConnectionRequest{
+func (c *Conn) initConnectionRequest(query bin.Object) bin.Object {
+	return c.wrapRequest(&tg.InitConnectionRequest{
 		APIID:          c.appID,
 		DeviceModel:    c.device.DeviceModel,
 		SystemVersion:  c.device.SystemVersion,
@@ -242,8 +249,14 @@ func (c *Conn) init(ctx context.Context) error {
 		LangCode:       c.device.LangCode,
 		Proxy:          c.device.Proxy,
 		Params:         c.device.Params,
-		Query:          c.wrapRequest(&tg.HelpGetConfigRequest{}),
+		Query:          query,
 	})
+}
+
+func (c *Conn) init(ctx context.Context) error {
+	c.log.Debug("Initializing")
+
+	q := c.initConnectionRequest(c.wrapRequest(&tg.HelpGetConfigRequest{}))
 	req := c.wrapRequest(&tg.InvokeWithLayerRequest{
 		Layer: tg.Layer,
 		Query: q,
