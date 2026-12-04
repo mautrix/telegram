@@ -330,6 +330,16 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 			// those go to the topic's own portal, which fetches them itself.
 			continue
 		}
+		if _, isUser := peer.(*tg.InputPeerUser); isUser && topicID > 0 {
+			// A message ID of a private chat is unique per login, not per portal: a message bridged into the
+			// private chat's own portal before its topics got portals cannot be bridged into the topic again.
+			if existing, err := tc.main.Bridge.DB.Message.GetFirstPartByID(ctx, portal.Receiver, ids.GetMessageIDFromMessage(message)); err != nil {
+				return nil, fmt.Errorf("failed to check if message was already bridged: %w", err)
+			} else if existing != nil {
+				log.Debug().Str("bridged_in", string(existing.Room.ID)).Msg("Skipping topic message already bridged into another portal")
+				continue
+			}
+		}
 
 		sender := tc.getEventSender(message, !portal.Metadata.(*PortalMetadata).IsSuperGroup)
 		intent, ok := portal.GetIntentFor(ctx, sender, tc.userLogin, bridgev2.RemoteEventBackfill)
