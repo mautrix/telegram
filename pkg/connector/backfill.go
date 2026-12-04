@@ -235,6 +235,10 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 			}
 			return nil, err
 		}
+		if !fetchParams.Forward {
+			messages = resp.GetMessages()
+			break
+		}
 		newMessages := resp.GetMessages()
 		var duplicateIDs []int
 		lowestID := 0
@@ -266,7 +270,7 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 				Ints("duplicate_message_ids", duplicateIDs).
 				Msg("Dropped messages already fetched in an earlier backfill chunk")
 		}
-		if len(newMessages) < chunkLimit || !fetchParams.Forward {
+		if len(newMessages) < chunkLimit {
 			break
 		} else if lowestIdx == -1 {
 			return nil, fmt.Errorf("forward backfill chunk at offset %d only contained already fetched messages", offsetID)
