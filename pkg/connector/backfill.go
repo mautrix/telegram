@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/exmaps"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -189,7 +190,7 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 		}
 	}
 	var messages []tg.MessageClass
-	seenMessageIDs := make(map[int]struct{})
+	dedupMessageIDs := make(exmaps.Set[int])
 	requestCount := 0
 	for limit > 0 {
 		requestCount++
@@ -237,17 +238,26 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 		newMessages := resp.GetMessages()
 		var duplicateIDs []int
 		lowestID := 0
-		for _, msg := range newMessages {
+		lowestIdx := -1
+		for i, msg := range newMessages {
 			msgID := msg.GetID()
-			if _, seen := seenMessageIDs[msgID]; seen {
+			if !dedupMessageIDs.Add(msgID) {
 				duplicateIDs = append(duplicateIDs, msgID)
 				continue
 			}
-			seenMessageIDs[msgID] = struct{}{}
 			messages = append(messages, msg)
-			if lowestID == 0 || msgID < lowestID {
+			if lowestIdx == -1 || msgID < lowestID {
 				lowestID = msgID
+				lowestIdx = i
 			}
+		}
+		if lowestIdx != len(newMessages)-1 {
+			log.Warn().
+				Int("offset_id", offsetID).
+				Int("chunk_size", len(newMessages)).
+				Int("lowest_id", lowestID).
+				Int("lowest_idx", lowestIdx).
+				Msg("Lowest message ID in backfill chunk is not the last message")
 		}
 		if len(duplicateIDs) > 0 {
 			log.Warn().
@@ -258,7 +268,7 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 		}
 		if len(newMessages) < chunkLimit || !fetchParams.Forward {
 			break
-		} else if lowestID == 0 {
+		} else if lowestIdx == -1 {
 			return nil, fmt.Errorf("forward backfill chunk at offset %d only contained already fetched messages", offsetID)
 		}
 		limit -= len(newMessages) - len(duplicateIDs)
