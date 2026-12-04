@@ -50,6 +50,8 @@ type GhostMetadata struct {
 
 	ContactSource   int64 `json:"contact_source,omitempty"`
 	SourceIsContact bool  `json:"source_is_contact,omitempty"`
+
+	ThreadedBot bool `json:"threaded_bot,omitzero"`
 }
 
 func (gm *GhostMetadata) IsMin() bool {

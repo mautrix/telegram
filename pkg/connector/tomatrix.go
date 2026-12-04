@@ -310,6 +310,10 @@ func (tc *TelegramClient) convertToMatrix(
 					cm.ReplyTo.MessageID = ids.MakeMessageID(portal.PortalKey, replyTo.ReplyToMsgID)
 				}
 			}
+			_, isUser := msg.PeerID.(*tg.PeerUser)
+			if isUser && replyTo.ForumTopic {
+				cm.ThreadRoot = ptr.Ptr(ids.MakeMessageID(portal.PortalKey, cmp.Or(replyTo.ReplyToTopID, replyTo.ReplyToMsgID)))
+			}
 			var sourceText, sourceHTML string
 			replyPeer, hasReplyPeer := replyTo.GetReplyToPeerID()
 			replyFrom, hasReplyFrom := replyTo.GetReplyFrom()

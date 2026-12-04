@@ -298,8 +298,13 @@ func (tc *TelegramClient) wrapUserInfo(ctx context.Context, u tg.UserClass, ghos
 		ExtraUpdates: func(ctx context.Context, ghost *bridgev2.Ghost) (changed bool) {
 			meta := ghost.Metadata.(*GhostMetadata)
 			if !user.Min {
-				changed = changed || meta.IsPremium != user.Premium || meta.Deleted != user.Deleted || meta.IsMin()
+				changed = changed ||
+					meta.IsPremium != user.Premium ||
+					meta.Deleted != user.Deleted ||
+					meta.ThreadedBot != user.BotForumView ||
+					meta.IsMin()
 				meta.IsPremium = user.Premium
+				meta.ThreadedBot = user.BotForumView
 				meta.Deleted = user.Deleted
 				meta.NotMin = true
 				if meta.ContactSource == 0 || meta.ContactSource == tc.telegramUserID || (!user.Contact && meta.SourceIsContact) {

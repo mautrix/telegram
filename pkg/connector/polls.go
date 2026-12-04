@@ -166,7 +166,7 @@ func (tc *TelegramClient) HandleMatrixPollStart(ctx context.Context, msg *bridge
 				Answers:        answers,
 			},
 		},
-		ReplyTo:  makeInputReplyTo(ctx, msg.ReplyTo, topicID),
+		ReplyTo:  makeInputReplyTo(ctx, msg.ReplyTo, msg.ThreadRoot, topicID),
 		RandomID: randomID,
 	})
 	if err != nil {
@@ -251,11 +251,12 @@ func (tc *TelegramClient) matrixToTelegramText(ctx context.Context, portal *brid
 	return tg.TextWithEntities{Text: message, Entities: entities}
 }
 
-func (tc *TelegramClient) isBotUser(ctx context.Context, userID int64) bool {
+func (tc *TelegramClient) isBotUser(ctx context.Context, userID int64) (bool, bool) {
 	ghost, err := tc.main.Bridge.GetGhostByID(ctx, ids.MakeUserID(userID))
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Int64("user_id", userID).Msg("Failed to get ghost to check if user is a bot")
-		return false
+	} else if ghost.IsBot {
+		return true, ghost.Metadata.(*GhostMetadata).ThreadedBot
 	}
-	return ghost.IsBot
+	return false, false
 }

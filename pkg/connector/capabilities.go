@@ -323,10 +323,15 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 		}
 	case ids.PeerTypeUser:
 		baseID += "+dm"
-		if id == tc.telegramUserID || tc.isBotUser(ctx, id) {
+		isBot, isThreaded := tc.isBotUser(ctx, id)
+		if id == tc.telegramUserID || isBot {
 			baseID += "+polls"
 		} else {
 			feat.Poll = event.CapLevelRejected
+		}
+		if isThreaded {
+			baseID += "+threaded_bot"
+			feat.Thread = event.CapLevelFullySupported
 		}
 		feat.BlockUser = !tc.metadata.IsBot && id != tc.telegramUserID
 		feat.ReportSpam = feat.BlockUser

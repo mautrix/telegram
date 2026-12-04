@@ -38,6 +38,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-telegram/pkg/connector/emojis"
 	"go.mau.fi/mautrix-telegram/pkg/connector/ids"
@@ -375,10 +376,12 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 func (tc *TelegramClient) getTopicID(ctx context.Context, peerID tg.PeerClass, rawReplyTo tg.MessageReplyHeaderClass) int {
 	topicID := rawGetTopicID(rawReplyTo)
 	if topicID != 0 {
-		channelPeer, _ := peerID.(*tg.PeerChannel)
-		err := tc.main.Store.Topic.Add(ctx, channelPeer.GetChannelID(), topicID)
-		if err != nil {
-			zerolog.Ctx(ctx).Err(err).Msg("Failed to save topic ID")
+		channelPeer, ok := peerID.(*tg.PeerChannel)
+		if ok {
+			err := tc.main.Store.Topic.Add(ctx, channelPeer.GetChannelID(), topicID)
+			if err != nil {
+				zerolog.Ctx(ctx).Err(err).Msg("Failed to save topic ID")
+			}
 		}
 	}
 	return topicID
@@ -753,19 +756,47 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 		return resultToError(res)
 
 	case *tg.MessageActionTopicCreate:
-		channelPeer, _ := msg.PeerID.(*tg.PeerChannel)
-		err := tc.main.Store.Topic.Add(ctx, channelPeer.GetChannelID(), msg.ID)
-		if err != nil {
-			return fmt.Errorf("failed to store new topic: %w", err)
+		switch peer := msg.PeerID.(type) {
+		case *tg.PeerChannel:
+			err := tc.main.Store.Topic.Add(ctx, peer.GetChannelID(), msg.ID)
+			if err != nil {
+				return fmt.Errorf("failed to store new topic: %w", err)
+			}
+			res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
+				EventMeta: eventMeta.
+					WithPortalKey(tc.makePortalKeyFromPeer(msg.PeerID, msg.ID)).
+					WithType(bridgev2.RemoteEventChatResync).
+					WithCreatePortal(true),
+				GetChatInfoFunc: tc.GetChatInfo,
+			})
+			return resultToError(res)
+		case *tg.PeerUser:
+			var mxc id.ContentURIString
+			if emojiID, ok := action.GetIconEmojiID(); ok {
+				customEmojis, err := tc.transferEmojisToMatrix(ctx, []int64{emojiID})
+				if err != nil {
+					return fmt.Errorf("failed to transfer custom emojis for topic create: %w", err)
+				}
+				for _, emoji := range customEmojis {
+					mxc = emoji.EmojiURI
+					break
+				}
+			}
+			content := &event.MessageEventContent{
+				MsgType: event.MsgNotice,
+				Body:    fmt.Sprintf("Created topic %q", action.GetTitle()),
+			}
+			if mxc != "" {
+				content.FormattedBody = fmt.Sprintf(
+					`Created topic <img data-mx-emoticon src="%s" height="32" width="32" alt="" /> %q`,
+					mxc, html.EscapeString(action.GetTitle()),
+				)
+			}
+			return tc.queueFormattedServiceNotice(eventMeta, msg, content)
+		default:
+			log.Warn().Type("peer_type", peer).Msg("ignoring topic create for non-channel/user peer")
+			return nil
 		}
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
-			EventMeta: eventMeta.
-				WithPortalKey(tc.makePortalKeyFromPeer(msg.PeerID, msg.ID)).
-				WithType(bridgev2.RemoteEventChatResync).
-				WithCreatePortal(true),
-			GetChatInfoFunc: tc.GetChatInfo,
-		})
-		return resultToError(res)
 	case *tg.MessageActionPinMessage:
 		var replyTo *networkid.MessageOptionalPartID
 		if header, ok := msg.ReplyTo.(*tg.MessageReplyHeader); ok && header.ReplyToMsgID != 0 {
@@ -873,6 +904,10 @@ func withGiftMessage(body string, message tg.TextWithEntities) string {
 }
 
 func (tc *TelegramClient) queueServiceNotice(eventMeta simplevent.EventMeta, msg *tg.MessageService, body string) error {
+	return tc.queueFormattedServiceNotice(eventMeta, msg, &event.MessageEventContent{MsgType: event.MsgNotice, Body: body})
+}
+
+func (tc *TelegramClient) queueFormattedServiceNotice(eventMeta simplevent.EventMeta, msg *tg.MessageService, content *event.MessageEventContent) error {
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[any]{
 		EventMeta: eventMeta.WithType(bridgev2.RemoteEventMessage),
 		ID:        ids.GetMessageIDFromMessage(msg),
@@ -880,7 +915,7 @@ func (tc *TelegramClient) queueServiceNotice(eventMeta simplevent.EventMeta, msg
 			return &bridgev2.ConvertedMessage{
 				Parts: []*bridgev2.ConvertedMessagePart{{
 					Type:    event.EventMessage,
-					Content: &event.MessageEventContent{MsgType: event.MsgNotice, Body: body},
+					Content: content,
 				}},
 			}, nil
 		},

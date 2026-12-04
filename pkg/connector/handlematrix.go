@@ -555,7 +555,7 @@ func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2
 
 	message, entities := matrixfmt.Parse(ctx, tc.matrixParser, msg.Content, msg.Portal, tc.getMaxMessageLength(ctx, msg.Content.MsgType.IsMedia()))
 
-	replyTo := makeInputReplyTo(ctx, msg.ReplyTo, topicID)
+	replyTo := makeInputReplyTo(ctx, msg.ReplyTo, msg.ThreadRoot, topicID)
 	randomID := parseRandomID(msg.InputTransactionID)
 
 	var updates tg.UpdatesClass
@@ -655,7 +655,7 @@ func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2
 	return
 }
 
-func makeInputReplyTo(ctx context.Context, replyToMsg *database.Message, topicID int) tg.InputReplyToClass {
+func makeInputReplyTo(ctx context.Context, replyToMsg, threadRoot *database.Message, topicID int) tg.InputReplyToClass {
 	var replyTo *tg.InputReplyToMessage
 	if replyToMsg != nil {
 		_, messageID, err := ids.ParseMessageID(replyToMsg.ID)
@@ -671,6 +671,19 @@ func makeInputReplyTo(ctx context.Context, replyToMsg *database.Message, topicID
 			replyTo = &tg.InputReplyToMessage{ReplyToMsgID: topicID}
 		} else {
 			replyTo.TopMsgID = topicID
+		}
+	} else if threadRoot != nil {
+		channelID, messageID, err := ids.ParseMessageID(threadRoot.ID)
+		if err != nil {
+			zerolog.Ctx(ctx).Warn().Err(err).Str("thread_root_id", string(threadRoot.ID)).
+				Msg("Failed to parse thread root message ID")
+		} else if channelID != 0 {
+			zerolog.Ctx(ctx).Warn().Str("thread_root_id", string(threadRoot.ID)).
+				Msg("Ignoring thread root in non-DM chat")
+		} else if replyTo == nil {
+			replyTo = &tg.InputReplyToMessage{ReplyToMsgID: messageID}
+		} else {
+			replyTo.TopMsgID = messageID
 		}
 	}
 	if replyTo == nil {
