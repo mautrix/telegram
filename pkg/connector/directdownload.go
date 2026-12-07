@@ -40,6 +40,7 @@ import (
 var _ bridgev2.DirectMediableNetwork = (*TelegramConnector)(nil)
 
 var errMediaNotAvailable = mautrix.MNotFound.WithMessage("Media is no longer available on Telegram")
+var errDirectMediaNotLoggedIn = mautrix.MForbidden.WithMessage("User not logged in")
 
 func (tc *TelegramClient) refetchMedia(ctx context.Context, peerType ids.PeerType, peerID int64, msgID int) (tg.MessageMediaClass, error) {
 	var messages tg.ModifiedMessagesMessages
@@ -130,14 +131,18 @@ func (tc *TelegramConnector) Download(ctx context.Context, mediaID networkid.Med
 
 	if userLogin == nil || userLogin.Client == nil {
 		log.Error().Msg("User does not have a login or client")
-		return nil, mautrix.MForbidden.WithMessage("User not logged in")
+		return nil, errDirectMediaNotLoggedIn
 	}
 
 	client := userLogin.Client.(*TelegramClient)
 
 	if !client.IsLoggedIn() {
+		if client.metadata.Session.HasAuthKey() && !client.clientInitialized.IsSet() {
+			log.Debug().Msg("Client is still connecting, returning media proxy error")
+			return nil, fmt.Errorf("%w: %w (client is connecting)", errDirectMediaNotLoggedIn, bridgev2.ErrNotLoggedIn)
+		}
 		log.Error().Msg("User is not logged in, returning media proxy error")
-		return nil, mautrix.MForbidden.WithMessage("User not logged in")
+		return nil, errDirectMediaNotLoggedIn
 	}
 
 	transferer := media.NewTransferer(client.client.API())
