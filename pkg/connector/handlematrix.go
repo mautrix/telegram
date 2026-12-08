@@ -31,6 +31,7 @@ import (
 	"io"
 	"math"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"slices"
 	"strconv"
@@ -248,6 +249,20 @@ func (tc *TelegramClient) pollSponsoredMessage(ctx context.Context, portal *brid
 	return nil
 }
 
+func gifToWebMParams(emoji bool) []string {
+	scaleFilter := "fps=fps='min(source_fps,30)',scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos"
+	if emoji {
+		scaleFilter = "fps=fps='min(source_fps,30)',scale=100:100:force_original_aspect_ratio=decrease:flags=lanczos,pad=100:100:(ow-iw)/2:(oh-ih)/2:color=0x00000000"
+	}
+	return []string{
+		"-vf", scaleFilter,
+		"-c:v", "libvpx-vp9",
+		"-pix_fmt", "yuva420p",
+		"-t", "3",
+		"-f", "webm",
+	}
+}
+
 func (tc *TelegramClient) transferMediaToTelegram(ctx context.Context, content *event.MessageEventContent, sticker, forceRetry, forceDocument bool) (tg.InputMediaClass, error) {
 	var upload tg.InputFileClass
 	info := content.GetInfo()
@@ -261,22 +276,27 @@ func (tc *TelegramClient) transferMediaToTelegram(ctx context.Context, content *
 	}
 	filename := content.GetFileName()
 	err := tc.main.Bridge.Bot.DownloadMediaToFile(ctx, content.URL, content.File, false, func(f *os.File) (err error) {
-		uploadFilename := f.Name()
-		if sticker && (info.MimeType == "image/png" || info.MimeType == "image/jpeg") {
-			tempFile, err := os.CreateTemp("", "telegram-sticker-*.webp")
-			if err != nil {
-				return err
+		if info.MimeType == "" {
+			header := make([]byte, 512)
+			n, err := f.ReadAt(header, 0)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return fmt.Errorf("%w: failed to read file header for mime type detection: %w", bridgev2.ErrMediaConvertFailed, err)
 			}
-			defer func() {
-				_ = tempFile.Close()
-				_ = os.Remove(tempFile.Name())
-			}()
+			info.MimeType = http.DetectContentType(header[:n])
+		}
+		uploadFilename := f.Name()
+		if sticker && (info.MimeType == "image/webp" || info.MimeType == "video/webm" || info.MimeType == "application/x-tgsticker") {
+			// no conversion necessary
+		} else if sticker && (info.MimeType == "image/png" || info.MimeType == "image/jpeg") {
 			if img, _, err := image.Decode(f); err != nil {
 				return fmt.Errorf("%w: failed to decode sticker image: %w", bridgev2.ErrMediaConvertFailed, err)
-			} else if err := webp.Encode(tempFile, img, nil); err != nil {
+			} else if err = f.Truncate(0); err != nil {
+				return fmt.Errorf("%w: failed to truncate sticker image file: %w", bridgev2.ErrMediaConvertFailed, err)
+			} else if _, err = f.Seek(0, io.SeekStart); err != nil {
+				return fmt.Errorf("%w: failed to seek sticker image file: %w", bridgev2.ErrMediaConvertFailed, err)
+			} else if err := webp.Encode(f, img, nil); err != nil {
 				return fmt.Errorf("%w: failed to encode sticker webp image: %w", bridgev2.ErrMediaConvertFailed, err)
 			}
-			uploadFilename = tempFile.Name()
 			info.MimeType = "image/webp"
 		} else if sticker && info.MimeType == "video/lottie+json" {
 			uploadFilename, err = media.CompressGZip(f)
@@ -285,13 +305,13 @@ func (tc *TelegramClient) transferMediaToTelegram(ctx context.Context, content *
 			}
 			defer os.Remove(uploadFilename)
 			info.MimeType = "application/x-tgsticker"
-		} else if sticker && (info.MimeType != "video/webm" && info.MimeType != "application/x-tgsticker") {
-			uploadFilename, err = ffmpeg.ConvertPath(ctx, uploadFilename, ".webp", []string{}, []string{}, false)
+		} else if sticker && info.MimeType == "image/gif" {
+			uploadFilename, err = ffmpeg.ConvertPath(ctx, uploadFilename, ".webm", []string{"-f", "gif"}, gifToWebMParams(false), false)
 			if err != nil {
-				return fmt.Errorf("%w: failed to convert sticker to webp: %w", bridgev2.ErrMediaConvertFailed, err)
+				return fmt.Errorf("%w: failed to convert sticker to webm: %w", bridgev2.ErrMediaConvertFailed, err)
 			}
 			defer os.Remove(uploadFilename)
-			info.MimeType = "image/webp"
+			info.MimeType = "video/webm"
 		} else if cfg, _, err := image.DecodeConfig(f); err != nil {
 			forceDocument = true
 		} else if fileInfo, err := f.Stat(); err != nil {
