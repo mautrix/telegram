@@ -635,7 +635,7 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPee
 					if err != nil {
 						return nil, fmt.Errorf("%w: %w", ErrChatInfoUnavailable, err)
 					}
-					tc.overrideChatInfoWithTopic(info, topic)
+					tc.overrideChatInfoWithTopic(info, channel.ID, topic)
 					if err = tc.fillTopicMembers(ctx, channel.ID, mfm, info.Members); err != nil {
 						zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
 					}
