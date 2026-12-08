@@ -274,9 +274,7 @@ func (tc *TelegramClient) overrideChatInfoWithTopic(info *bridgev2.ChatInfo, cha
 	if topic.Closed {
 		info.Members.PowerLevels.EventsDefault = manageTopicsPowerLevel
 		anonymousAdminMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(channelID))
-		info.Members.PowerLevels.Custom = func(content *event.PowerLevelsEventContent) bool {
-			return content.EnsureUserLevel(anonymousAdminMXID, *manageTopicsPowerLevel)
-		}
+		info.Members.PowerLevels.SetExtraUser(anonymousAdminMXID, *manageTopicsPowerLevel)
 	}
 }
 
@@ -967,9 +965,7 @@ func (tc *TelegramClient) getPowerLevelOverridesFromBannedRights(entity tg.ChatC
 		plo.EventsDefault = otherPowerLevel
 		if isChannel {
 			anonymousAdminMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(channel.ID))
-			plo.Custom = func(content *event.PowerLevelsEventContent) bool {
-				return content.EnsureUserLevel(anonymousAdminMXID, *anonymousPowerLevel)
-			}
+			plo.SetExtraUser(anonymousAdminMXID, *anonymousPowerLevel)
 		}
 	} else {
 		plo.EventsDefault = anyonePowerLevel
