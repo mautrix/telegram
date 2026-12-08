@@ -274,10 +274,8 @@ func (tc *TelegramClient) overrideChatInfoWithTopic(info *bridgev2.ChatInfo, cha
 	if topic.Closed {
 		info.Members.PowerLevels.EventsDefault = manageTopicsPowerLevel
 		anonymousAdminMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(channelID))
-		prevCustom := info.Members.PowerLevels.Custom
 		info.Members.PowerLevels.Custom = func(content *event.PowerLevelsEventContent) bool {
-			changed := prevCustom != nil && prevCustom(content)
-			return content.EnsureUserLevel(anonymousAdminMXID, *manageTopicsPowerLevel) || changed
+			return content.EnsureUserLevel(anonymousAdminMXID, *manageTopicsPowerLevel)
 		}
 	}
 }
