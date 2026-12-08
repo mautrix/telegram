@@ -269,10 +269,16 @@ func hasEditTimeLimit(chat *tg.Channel) bool {
 	return chat.DefaultBannedRights.PinMessages || ownPinRestricted
 }
 
-func (tc *TelegramClient) overrideChatInfoWithTopic(info *bridgev2.ChatInfo, topic *tg.ForumTopic) {
+func (tc *TelegramClient) overrideChatInfoWithTopic(info *bridgev2.ChatInfo, channelID int64, topic *tg.ForumTopic) {
 	info.Name = ptr.Ptr(topic.Title + " - " + *info.Name)
 	if topic.Closed {
 		info.Members.PowerLevels.EventsDefault = manageTopicsPowerLevel
+		anonymousAdminMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(channelID))
+		prevCustom := info.Members.PowerLevels.Custom
+		info.Members.PowerLevels.Custom = func(content *event.PowerLevelsEventContent) bool {
+			changed := prevCustom != nil && prevCustom(content)
+			return content.EnsureUserLevel(anonymousAdminMXID, *manageTopicsPowerLevel) || changed
+		}
 	}
 }
 
@@ -744,7 +750,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 			if err != nil {
 				return nil, err
 			}
-			tc.overrideChatInfoWithTopic(info, topic)
+			tc.overrideChatInfoWithTopic(info, channel.ID, topic)
 			info.UserLocal = &bridgev2.UserLocalPortalInfo{
 				MutedUntil: tc.getMutedUntil(ctx, &tg.InputNotifyChats{}, topic.NotifySettings, tc.getForumMutedUntil(ctx, id)),
 			}
