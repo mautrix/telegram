@@ -170,6 +170,9 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 	if topicID == ids.TopicIDSpaceRoom {
 		return nil, nil
 	}
+	if topicID > 0 {
+		aggressiveDedup = true
+	}
 	limit := fetchParams.Count
 	const chunkLimit = 100
 	makeReq := func() bin.Object {
