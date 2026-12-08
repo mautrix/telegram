@@ -183,17 +183,11 @@ func reencodeImage(data []byte, resizer func(image.Image, int) *image.RGBA, size
 	return buf.Bytes(), "image/png", nil
 }
 
-func convertGIFToWebM(ctx context.Context, data []byte, scaleFilter string) ([]byte, string, error) {
+func convertGIFToWebM(ctx context.Context, data []byte, emoji bool) ([]byte, string, error) {
 	if !ffmpeg.Supported() {
 		return nil, "", fmt.Errorf("ffmpeg is not available")
 	}
-	webmData, err := ffmpeg.ConvertBytes(ctx, data, ".webm", nil, []string{
-		"-vf", scaleFilter,
-		"-c:v", "libvpx-vp9",
-		"-pix_fmt", "yuva420p",
-		"-t", "3",
-		"-f", "webm",
-	}, "image/gif")
+	webmData, err := ffmpeg.ConvertBytes(ctx, data, ".webm", []string{"-f", "gif"}, gifToWebMParams(emoji), "image/gif")
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to convert gif to webm: %w", err)
 	}
@@ -201,10 +195,10 @@ func convertGIFToWebM(ctx context.Context, data []byte, scaleFilter string) ([]b
 }
 
 func normalizeImage(ctx context.Context, data []byte, info *event.FileInfo, emoji bool) (convertedData []byte, convertedMime string, err error) {
+	if info.MimeType == "image/gif" {
+		return convertGIFToWebM(ctx, data, emoji)
+	}
 	if emoji {
-		if info.MimeType == "image/gif" {
-			return convertGIFToWebM(ctx, data, "fps=fps='min(source_fps,30)',scale=100:100:force_original_aspect_ratio=decrease:flags=lanczos,pad=100:100:(ow-iw)/2:(oh-ih)/2:color=0x00000000")
-		}
 		if info.Width == 100 && info.Height == 100 {
 			return data, info.MimeType, nil
 		}
@@ -212,9 +206,6 @@ func normalizeImage(ctx context.Context, data []byte, info *event.FileInfo, emoj
 	} else {
 		if info.Width == 512 || info.Height == 512 {
 			return data, info.MimeType, nil
-		}
-		if info.MimeType == "image/gif" {
-			return convertGIFToWebM(ctx, data, "fps=fps='min(source_fps,30)',scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos")
 		}
 		return reencodeImage(data, resizeSticker, 512)
 	}

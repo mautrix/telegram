@@ -20,10 +20,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exslices"
+	"go.mau.fi/util/ffmpeg"
 	"go.mau.fi/util/jsontime"
 	"go.mau.fi/util/ptr"
 	"go.mau.fi/util/variationselector"
@@ -65,7 +67,7 @@ func (tc *TelegramConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilit
 }
 
 func (tc *TelegramConnector) GetBridgeInfoVersion() (info, capabilities int) {
-	return 1, 21
+	return 1, 22
 }
 
 // TODO get these from getConfig instead of hardcoding?
@@ -169,8 +171,12 @@ var fileCaps = event.FileFeatureMap{
 	},
 }
 var premiumFileCaps event.FileFeatureMap
+var initCapsOnce sync.Once
 
-func init() {
+func initCaps() {
+	if ffmpeg.Supported() {
+		fileCaps[event.CapMsgSticker].MimeTypes["image/gif"] = event.CapLevelPartialSupport
+	}
 	premiumFileCaps = make(event.FileFeatureMap, len(fileCaps))
 	for k, v := range fileCaps {
 		cloned := ptr.Clone(v)
@@ -233,6 +239,9 @@ var telegramTimers = makeTimerList()
 
 func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
 	baseID := "fi.mau.telegram.capabilities.2026_11_18"
+	if ffmpeg.Supported() {
+		baseID += "+ffmpeg"
+	}
 	feat := &event.RoomFeatures{
 		Formatting:          formattingCaps,
 		File:                fileCaps,

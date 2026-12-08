@@ -129,21 +129,21 @@ func (c *AnimatedStickerConfig) convertWebm(ctx context.Context, src *os.File) *
 	case "png":
 		newPath, err = ffmpeg.ConvertPath(
 			ctx, src.Name(), ".png",
-			[]string{"-ss", "0", "-c:v", "libvpx-vp9"},
+			[]string{"-f", "webm", "-ss", "0", "-c:v", "libvpx-vp9"},
 			[]string{"-frames:v", "1"},
 			false,
 		)
 	case "gif":
 		newPath, err = ffmpeg.ConvertPath(
 			ctx, src.Name(), ".gif",
-			[]string{"-c:v", "libvpx-vp9"},
+			[]string{"-f", "webm", "-c:v", "libvpx-vp9"},
 			[]string{"-vf", "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"},
 			false,
 		)
 	case "webp":
 		newPath, err = ffmpeg.ConvertPath(
 			ctx, src.Name(), ".webp",
-			[]string{"-c:v", "libvpx-vp9"},
+			[]string{"-f", "webm", "-c:v", "libvpx-vp9"},
 			[]string{"-loop", "0"},
 			false,
 		)
