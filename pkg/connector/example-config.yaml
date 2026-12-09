@@ -63,6 +63,10 @@ proxy:
     # Proxy authentication (optional). Put MTProxy secret in password field.
     username:
     password:
+# Telegram DC IDs that should be connected to through the proxy, e.g. [1, 5].
+# Applies to both the proxy above and the top-level bridge proxy. Empty means all DCs.
+# When set, Bot API requests during bot login don't use the proxy.
+proxy_dcs: []
 
 sync:
     # Number of most recently active dialogs to check when syncing chats.

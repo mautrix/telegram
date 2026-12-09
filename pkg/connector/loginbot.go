@@ -71,14 +71,9 @@ func (bl *BotLogin) SubmitUserInput(ctx context.Context, input map[string]string
 	ctx = log.WithContext(ctx)
 
 	botToken := input[LoginStepIDBotToken]
-	dialFunc, err := GetProxyDialFunc(bl.main.Config.ProxyConfig)
+	httpClient, err := bl.main.getBotAPIHTTPClient(ctx)
 	if err != nil {
 		return nil, err
-	}
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			DialContext: dialFunc,
-		},
 	}
 	err = logoutBotAPI(ctx, botToken, httpClient)
 	if err != nil {

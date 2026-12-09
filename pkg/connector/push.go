@@ -366,7 +366,7 @@ func (tc *TelegramClient) backfillPushedMessage(ctx context.Context, portalKey n
 	} else if needed, err := needsBackfill(ctx, latestMessage); err != nil || !needed {
 		return err
 	}
-	resolver, err := GetProxyResolver(tc.main.Config.ProxyConfig)
+	resolver, err := tc.main.getProxyResolver(ctx, "connect")
 	if err != nil {
 		return err
 	}
