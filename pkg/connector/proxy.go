@@ -118,7 +118,7 @@ type proxyResolver struct {
 	reason   string
 
 	lookupLock sync.Mutex
-	lookedUp   bool
+	lookedUp   atomic.Bool
 	cached     atomic.Pointer[dcs.Resolver]
 }
 
@@ -138,10 +138,9 @@ func (r *proxyResolver) pick(ctx context.Context, dc int) (*dcs.Resolver, error)
 		return cached, nil
 	}
 	reason := r.reason
-	if r.lookedUp {
+	if r.lookedUp.Swap(true) {
 		reason = "reconnect"
 	}
-	r.lookedUp = true
 	proxied, err := r.lookup(ctx, reason)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -167,13 +166,18 @@ func (r *proxyResolver) lookup(ctx context.Context, reason string) (*dcs.Resolve
 	return &proxied, nil
 }
 
+func (r *proxyResolver) reset() {
+	r.lookedUp.Store(false)
+	r.cached.Store(nil)
+}
+
 func (r *proxyResolver) dial(ctx context.Context, dc int, fn func(dcs.Resolver) (transport.Conn, error)) (transport.Conn, error) {
 	resolver, err := r.pick(ctx, dc)
 	if err != nil {
 		return nil, err
 	}
 	conn, err := fn(*resolver)
-	if err != nil && ctx.Err() == nil && r.cached.CompareAndSwap(resolver, nil) {
+	if err != nil && !errors.Is(ctx.Err(), context.Canceled) && r.cached.CompareAndSwap(resolver, nil) {
 		zerolog.Ctx(ctx).Debug().Err(err).Int("dc_id", dc).Msg("Dial through proxy failed, dropping cached proxy")
 	}
 	return conn, err

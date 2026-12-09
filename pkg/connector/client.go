@@ -637,6 +637,7 @@ func (tc *TelegramClient) Connect(ctx context.Context) {
 	tc.clientCancel = cancel
 	tc.clientDone.Clear()
 	tc.clientInitialized.Clear()
+	tc.resolver.reset()
 	go tc.runInBackground(ctx)
 }
 
