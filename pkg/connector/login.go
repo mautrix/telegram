@@ -221,7 +221,7 @@ func (bl *baseLogin) makeClient(ctx context.Context, dispatcher *tg.UpdateDispat
 	if dispatcher == nil {
 		dispatcher = ptr.Ptr(tg.NewUpdateDispatcher())
 	}
-	resolver, err := GetProxyResolver(bl.main.Config.ProxyConfig)
+	resolver, err := bl.main.getProxyResolver(ctx, "login")
 	if err != nil {
 		return err
 	}

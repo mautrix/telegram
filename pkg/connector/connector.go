@@ -46,6 +46,9 @@ func (tc *TelegramConnector) Init(bridge *bridgev2.Bridge) {
 }
 
 func (tc *TelegramConnector) Start(ctx context.Context) error {
+	if err := tc.validateProxyConfig(); err != nil {
+		return err
+	}
 	return tc.Store.Upgrade(ctx)
 }
 

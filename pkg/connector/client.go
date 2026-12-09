@@ -92,6 +92,7 @@ type TelegramClient struct {
 	userLogin         *bridgev2.UserLogin
 	metadata          *UserLoginMetadata
 	client            *telegram.Client
+	resolver          *proxyResolver
 	updatesManager    *updates.Manager
 	dispatcher        tg.UpdateDispatcher
 	clientCtx         context.Context
@@ -245,7 +246,7 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		Storage:            client.ScopedStore,
 		AccessHasher:       client.ScopedStore,
 	})
-	resolver, err := GetProxyResolver(tc.Config.ProxyConfig)
+	client.resolver, err = tc.newProxyResolver()
 	if err != nil {
 		return nil, err
 	}
@@ -253,7 +254,7 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		CustomSessionStorage: &login.Metadata.(*UserLoginMetadata).Session,
 		Logger:               zaplog,
 		UpdateHandler:        client.updatesManager,
-		Resolver:             resolver,
+		Resolver:             client.resolver,
 		OnDead:               client.onDead,
 		OnSession:            client.onSession,
 		OnConnected:          client.onConnected,
@@ -641,6 +642,17 @@ func (tc *TelegramClient) Connect(ctx context.Context) {
 
 func (tc *TelegramClient) runInBackground(ctx context.Context) {
 	log := zerolog.Ctx(ctx)
+	if err := tc.main.updateProxy(ctx, tc.resolver, "connect"); err != nil {
+		tc.clientDone.Set()
+		tc.clientInitialized.Set()
+		if ctx.Err() != nil {
+			log.Debug().AnErr("ctx_err", ctx.Err()).Msg("Client disconnected during proxy lookup")
+			return
+		}
+		log.Err(err).Msg("Failed to update proxy")
+		tc.sendBadCredentialsOrUnknownError(err)
+		return
+	}
 	err := tc.client.Run(ctx, func(ctx context.Context) error {
 		tc.notifyDefaultsLock.Lock()
 		clear(tc.notifyDefaults)
@@ -766,7 +778,7 @@ func (tc *TelegramClient) LogoutRemote(ctx context.Context) {
 }
 
 func (tc *TelegramClient) logoutWithNewClient(ctx context.Context) error {
-	resolver, err := GetProxyResolver(tc.main.Config.ProxyConfig)
+	resolver, err := tc.main.getProxyResolver(ctx, "connect")
 	if err != nil {
 		return err
 	}
