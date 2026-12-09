@@ -4,6 +4,7 @@ package pool
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/go-faster/errors"
 	"go.uber.org/atomic"
@@ -46,6 +47,8 @@ type DC struct {
 	// free connection in 3rd acquire case.
 	stuck *tdsync.ResetReady
 
+	dialBackoff *DialBackoff // immutable
+
 	closed atomic.Bool
 }
 
@@ -64,6 +67,8 @@ func NewDC(ctx context.Context, id int, newConn func() Conn, opts DCOptions) *DC
 		freeReq: newReqMap(),
 		max:     opts.MaxOpenConnections,
 		stuck:   tdsync.NewResetReady(),
+
+		dialBackoff: opts.DialBackoff,
 	}
 }
 
@@ -77,7 +82,22 @@ func (c *DC) createConnection(id int64) *poolConn {
 	}
 
 	c.grp.Go(func(groupCtx context.Context) (err error) {
-		defer c.dead(conn, err)
+		defer func() {
+			select {
+			case <-conn.Ready():
+				c.dialBackoff.reset()
+			default:
+				if groupCtx.Err() == nil {
+					delay := c.dialBackoff.failed()
+					c.log.Debug("Connection failed before becoming ready, backing off",
+						zap.Int64("conn_id", id),
+						zap.Duration("backoff", delay),
+						zap.Error(err),
+					)
+				}
+			}
+			c.dead(conn, err)
+		}()
 		return conn.Run(groupCtx)
 	})
 
@@ -171,6 +191,21 @@ retry:
 	// 2nd case: no free connections, but can create one.
 	// c.max < 1 means unlimited
 	if c.max < 1 || c.total < c.max {
+		if delay := c.dialBackoff.delay(); delay > 0 {
+			c.mu.Unlock()
+			c.log.Debug("Waiting before creating new connection", zap.Duration("delay", delay))
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+				goto retry
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-c.ctx.Done():
+				timer.Stop()
+				return nil, errors.Wrap(c.ctx.Err(), "DC closed")
+			}
+		}
 		c.total++
 		c.mu.Unlock()
 
@@ -185,6 +220,7 @@ retry:
 		case <-c.ctx.Done():
 			return nil, errors.Wrap(c.ctx.Err(), "DC closed")
 		case <-conn.Ready():
+			c.dialBackoff.reset()
 			return conn, nil
 		case <-conn.Dead():
 			c.dead(conn, nil)
