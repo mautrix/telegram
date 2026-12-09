@@ -24,8 +24,10 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"sync"
 	"sync/atomic"
 
+	"github.com/rs/zerolog"
 	"golang.org/x/net/proxy"
 
 	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram/dcs"
@@ -45,6 +47,10 @@ func (tc *TelegramConnector) networkProxyEnabled() bool {
 func (tc *TelegramConnector) validateProxyConfig() error {
 	if tc.bridgeProxyEnabled() && tc.networkProxyEnabled() {
 		return errors.New("both the top-level proxy and network.proxy are configured, only one may be set")
+	} else if cfg := tc.Bridge.Config.Proxy; cfg.URL != "" && cfg.LookupURL == "" {
+		if _, err := proxyDialFuncFromURL(cfg.URL); err != nil {
+			return fmt.Errorf("invalid proxy URL: %w", err)
+		}
 	}
 	return nil
 }
@@ -106,89 +112,105 @@ func proxyDialFuncFromURL(proxyURL string) (dcs.DialFunc, error) {
 
 type proxyResolver struct {
 	direct   dcs.Resolver
-	proxied  atomic.Pointer[dcs.Resolver]
+	static   dcs.Resolver
 	proxyDCs []int
-	useProxy bool
+	getProxy func(ctx context.Context, reason string) (string, error)
+	reason   string
+
+	lookupLock sync.Mutex
+	lookedUp   bool
+	cached     atomic.Pointer[dcs.Resolver]
 }
 
-var errProxyNotReady = errors.New("proxy is configured but hasn't been looked up yet")
-
-func (r *proxyResolver) pick(dc int) (dcs.Resolver, error) {
-	if !r.useProxy || (len(r.proxyDCs) > 0 && !slices.Contains(r.proxyDCs, dc)) {
-		return r.direct, nil
+func (r *proxyResolver) pick(ctx context.Context, dc int) (*dcs.Resolver, error) {
+	if len(r.proxyDCs) > 0 && !slices.Contains(r.proxyDCs, dc) {
+		return &r.direct, nil
+	} else if r.static != nil {
+		return &r.static, nil
+	} else if r.getProxy == nil {
+		return &r.direct, nil
+	} else if cached := r.cached.Load(); cached != nil {
+		return cached, nil
 	}
-	proxied := r.proxied.Load()
-	if proxied == nil {
-		return nil, errProxyNotReady
+	r.lookupLock.Lock()
+	defer r.lookupLock.Unlock()
+	if cached := r.cached.Load(); cached != nil {
+		return cached, nil
 	}
-	return *proxied, nil
-}
-
-func (r *proxyResolver) Primary(ctx context.Context, dc int, list dcs.List) (transport.Conn, error) {
-	resolver, err := r.pick(dc)
+	reason := r.reason
+	if r.lookedUp {
+		reason = "reconnect"
+	}
+	r.lookedUp = true
+	proxied, err := r.lookup(ctx, reason)
 	if err != nil {
-		return nil, err
-	}
-	return resolver.Primary(ctx, dc, list)
-}
-
-func (r *proxyResolver) MediaOnly(ctx context.Context, dc int, list dcs.List) (transport.Conn, error) {
-	resolver, err := r.pick(dc)
-	if err != nil {
-		return nil, err
-	}
-	return resolver.MediaOnly(ctx, dc, list)
-}
-
-func (r *proxyResolver) CDN(ctx context.Context, dc int, list dcs.List) (transport.Conn, error) {
-	resolver, err := r.pick(dc)
-	if err != nil {
-		return nil, err
-	}
-	return resolver.CDN(ctx, dc, list)
-}
-
-func (tc *TelegramConnector) newProxyResolver() (*proxyResolver, error) {
-	r := &proxyResolver{
-		direct:   dcs.Plain(dcs.PlainOptions{}),
-		proxyDCs: tc.Config.ProxyDCs,
-	}
-	if tc.networkProxyEnabled() {
-		proxied, err := GetProxyResolver(tc.Config.ProxyConfig)
-		if err != nil {
-			return nil, err
+		if ctx.Err() == nil {
+			zerolog.Ctx(ctx).Warn().Err(err).Int("dc_id", dc).Str("reason", reason).Msg("Proxy lookup failed, connection will be retried")
 		}
-		r.proxied.Store(&proxied)
-		r.useProxy = true
-	} else if tc.bridgeProxyEnabled() {
-		r.useProxy = true
+		return nil, err
 	}
-	return r, nil
+	r.cached.Store(proxied)
+	zerolog.Ctx(ctx).Debug().Int("dc_id", dc).Str("reason", reason).Msg("Looked up proxy for Telegram connection")
+	return proxied, nil
 }
 
-func (tc *TelegramConnector) updateProxy(ctx context.Context, r *proxyResolver, reason string) error {
-	if !tc.bridgeProxyEnabled() {
-		return nil
-	}
-	proxyURL, err := tc.Bridge.GetProxy(ctx, reason)
+func (r *proxyResolver) lookup(ctx context.Context, reason string) (*dcs.Resolver, error) {
+	proxyURL, err := r.getProxy(ctx, reason)
 	if err != nil {
-		return fmt.Errorf("failed to get proxy address: %w", err)
+		return nil, fmt.Errorf("failed to get proxy address: %w", err)
 	}
 	dialFunc, err := proxyDialFuncFromURL(proxyURL)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	proxied := dcs.Plain(dcs.PlainOptions{Dial: dialFunc})
-	r.proxied.Store(&proxied)
-	return nil
+	return &proxied, nil
 }
 
-func (tc *TelegramConnector) getProxyResolver(ctx context.Context, reason string) (*proxyResolver, error) {
-	r, err := tc.newProxyResolver()
+func (r *proxyResolver) dial(ctx context.Context, dc int, fn func(dcs.Resolver) (transport.Conn, error)) (transport.Conn, error) {
+	resolver, err := r.pick(ctx, dc)
 	if err != nil {
 		return nil, err
-	} else if err = tc.updateProxy(ctx, r, reason); err != nil {
-		return nil, err
+	}
+	conn, err := fn(*resolver)
+	if err != nil && ctx.Err() == nil && r.cached.CompareAndSwap(resolver, nil) {
+		zerolog.Ctx(ctx).Debug().Err(err).Int("dc_id", dc).Msg("Dial through proxy failed, dropping cached proxy")
+	}
+	return conn, err
+}
+
+func (r *proxyResolver) Primary(ctx context.Context, dc int, list dcs.List) (transport.Conn, error) {
+	return r.dial(ctx, dc, func(resolver dcs.Resolver) (transport.Conn, error) {
+		return resolver.Primary(ctx, dc, list)
+	})
+}
+
+func (r *proxyResolver) MediaOnly(ctx context.Context, dc int, list dcs.List) (transport.Conn, error) {
+	return r.dial(ctx, dc, func(resolver dcs.Resolver) (transport.Conn, error) {
+		return resolver.MediaOnly(ctx, dc, list)
+	})
+}
+
+func (r *proxyResolver) CDN(ctx context.Context, dc int, list dcs.List) (transport.Conn, error) {
+	return r.dial(ctx, dc, func(resolver dcs.Resolver) (transport.Conn, error) {
+		return resolver.CDN(ctx, dc, list)
+	})
+}
+
+func (tc *TelegramConnector) newProxyResolver(reason string) (*proxyResolver, error) {
+	r := &proxyResolver{
+		direct:   dcs.Plain(dcs.PlainOptions{}),
+		proxyDCs: tc.Config.ProxyDCs,
+		reason:   reason,
+	}
+	if tc.networkProxyEnabled() {
+		static, err := GetProxyResolver(tc.Config.ProxyConfig)
+		if err != nil {
+			return nil, err
+		}
+		r.static = static
+	} else if tc.bridgeProxyEnabled() {
+		r.getProxy = tc.Bridge.GetProxy
 	}
 	return r, nil
 }

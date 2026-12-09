@@ -246,7 +246,7 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		Storage:            client.ScopedStore,
 		AccessHasher:       client.ScopedStore,
 	})
-	client.resolver, err = tc.newProxyResolver()
+	client.resolver, err = tc.newProxyResolver("connect")
 	if err != nil {
 		return nil, err
 	}
@@ -642,17 +642,6 @@ func (tc *TelegramClient) Connect(ctx context.Context) {
 
 func (tc *TelegramClient) runInBackground(ctx context.Context) {
 	log := zerolog.Ctx(ctx)
-	if err := tc.main.updateProxy(ctx, tc.resolver, "connect"); err != nil {
-		tc.clientDone.Set()
-		tc.clientInitialized.Set()
-		if ctx.Err() != nil {
-			log.Debug().AnErr("ctx_err", ctx.Err()).Msg("Client disconnected during proxy lookup")
-			return
-		}
-		log.Err(err).Msg("Failed to update proxy")
-		tc.sendBadCredentialsOrUnknownError(err)
-		return
-	}
 	err := tc.client.Run(ctx, func(ctx context.Context) error {
 		tc.notifyDefaultsLock.Lock()
 		clear(tc.notifyDefaults)
@@ -778,14 +767,10 @@ func (tc *TelegramClient) LogoutRemote(ctx context.Context) {
 }
 
 func (tc *TelegramClient) logoutWithNewClient(ctx context.Context) error {
-	resolver, err := tc.main.getProxyResolver(ctx, "connect")
-	if err != nil {
-		return err
-	}
 	client := telegram.NewClient(tc.main.Config.APIID, tc.main.Config.APIHash, telegram.Options{
 		CustomSessionStorage: &tc.metadata.Session,
 		Logger:               zap.New(zerozap.NewWithLevels(*zerolog.Ctx(ctx), zapLevelMap)),
-		Resolver:             resolver,
+		Resolver:             tc.resolver,
 		Device:               tc.main.deviceConfig(),
 		NoUpdates:            true,
 	})
