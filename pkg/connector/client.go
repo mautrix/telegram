@@ -643,9 +643,13 @@ func (tc *TelegramClient) Connect(ctx context.Context) {
 func (tc *TelegramClient) runInBackground(ctx context.Context) {
 	log := zerolog.Ctx(ctx)
 	if err := tc.main.updateProxy(ctx, tc.resolver, "connect"); err != nil {
-		log.Err(err).Msg("Failed to update proxy")
 		tc.clientDone.Set()
 		tc.clientInitialized.Set()
+		if ctx.Err() != nil {
+			log.Debug().AnErr("ctx_err", ctx.Err()).Msg("Client disconnected during proxy lookup")
+			return
+		}
+		log.Err(err).Msg("Failed to update proxy")
 		tc.sendBadCredentialsOrUnknownError(err)
 		return
 	}
