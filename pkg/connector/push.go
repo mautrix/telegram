@@ -366,10 +366,6 @@ func (tc *TelegramClient) backfillPushedMessage(ctx context.Context, portalKey n
 	} else if needed, err := needsBackfill(ctx, latestMessage); err != nil || !needed {
 		return err
 	}
-	resolver, err := tc.main.getProxyResolver(ctx, "connect")
-	if err != nil {
-		return err
-	}
 	prevClient := tc.client
 	defer func() {
 		tc.client = prevClient
@@ -377,7 +373,7 @@ func (tc *TelegramClient) backfillPushedMessage(ctx context.Context, portalKey n
 	tc.client = telegram.NewClient(tc.main.Config.APIID, tc.main.Config.APIHash, telegram.Options{
 		CustomSessionStorage: &tc.metadata.Session,
 		Logger:               zap.New(zerozap.NewWithLevels(*zerolog.Ctx(ctx), zapLevelMap)),
-		Resolver:             resolver,
+		Resolver:             tc.resolver,
 		Device:               tc.main.deviceConfig(),
 		NoUpdates:            true,
 	})
