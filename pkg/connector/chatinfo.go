@@ -865,24 +865,13 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		pl, err = tc.main.Bridge.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
 		if err != nil {
 			return false
-		}
-		requiredLevel := max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted))
-		if pl.GetUserLevel(sendErr.Intent.GetMXID()) < requiredLevel {
-			if topicID <= 0 {
-				return false
-			}
-			log.Debug().
-				Int("required_level", requiredLevel).
-				Msg("Raising channel sender power level after Telegram accepted its message in topic")
+		} else if requiredLevel := max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted)); pl.GetUserLevel(sendErr.Intent.GetMXID()) < requiredLevel {
+			log.Debug().Int("required_level", requiredLevel).Msg("Raising channel sender power level after Telegram accepted its message")
 			sendErr.Portal.UpdateInfo(ctx, &bridgev2.ChatInfo{
 				Members: &bridgev2.ChatMemberList{
 					PowerLevels: (&bridgev2.PowerLevelOverrides{}).SetExtraUser(sendErr.Intent.GetMXID(), requiredLevel),
 				},
 			}, tc.userLogin, nil, time.Time{})
-			pl, err = tc.main.Bridge.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
-			if err != nil || pl.GetUserLevel(sendErr.Intent.GetMXID()) < max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted)) {
-				return false
-			}
 		}
 		tc.forbiddenSenderChecks.Delete(checkKey)
 		return true
