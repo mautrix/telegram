@@ -872,6 +872,10 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 					PowerLevels: (&bridgev2.PowerLevelOverrides{}).SetExtraUser(sendErr.Intent.GetMXID(), requiredLevel),
 				},
 			}, tc.userLogin, nil, time.Time{})
+			pl, err = tc.main.Bridge.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
+			if err != nil || pl.GetUserLevel(sendErr.Intent.GetMXID()) < requiredLevel {
+				return false
+			}
 		}
 		tc.forbiddenSenderChecks.Delete(checkKey)
 		return true
