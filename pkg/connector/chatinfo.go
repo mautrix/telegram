@@ -832,7 +832,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		return false
 	}
 	senderType, userID, err := ids.ParseUserID(ghostID)
-	if err != nil || (senderType != ids.PeerTypeChannel && !sendErr.Portal.Metadata.(*PortalMetadata).IsSuperGroup) {
+	if err != nil || ((senderType != ids.PeerTypeChannel || userID != channelID) && !sendErr.Portal.Metadata.(*PortalMetadata).IsSuperGroup) {
 		return false
 	}
 	checkKey := fmt.Sprintf("%s/%s", sendErr.Portal.ID, ghostID)
