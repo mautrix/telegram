@@ -1446,7 +1446,18 @@ func (tc *TelegramClient) HandleRoomTag(ctx context.Context, msg *bridgev2.Matri
 		Pinned: slices.Contains(maps.Keys(msg.Content.Tags), event.RoomTagFavourite),
 		Peer:   &tg.InputDialogPeer{Peer: inputPeer},
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	folderID := 0
+	if _, archived := msg.Content.Tags[event.RoomTagLowPriority]; archived {
+		folderID = archiveFolderID
+	}
+	updates, err := tc.client.API().FoldersEditPeerFolders(ctx, []tg.InputFolderPeer{{Peer: inputPeer, FolderID: folderID}})
+	if err != nil {
+		return err
+	}
+	return tc.dispatcher.Handle(ctx, updates)
 }
 
 func deleteAllHistory(ctx context.Context, deleteHistory func() (*tg.MessagesAffectedHistory, error)) error {
