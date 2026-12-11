@@ -79,6 +79,7 @@ var (
 	_ bridgev2.DisappearTimerChangingNetworkAPI   = (*TelegramClient)(nil)
 	_ bridgev2.MuteHandlingNetworkAPI             = (*TelegramClient)(nil)
 	_ bridgev2.TagHandlingNetworkAPI              = (*TelegramClient)(nil)
+	_ bridgev2.MarkedUnreadHandlingNetworkAPI     = (*TelegramClient)(nil)
 	_ bridgev2.ChatViewingNetworkAPI              = (*TelegramClient)(nil)
 	_ bridgev2.DeleteChatHandlingNetworkAPI       = (*TelegramClient)(nil)
 	_ bridgev2.RoomNameHandlingNetworkAPI         = (*TelegramClient)(nil)
@@ -1444,6 +1445,23 @@ func (tc *TelegramClient) HandleRoomTag(ctx context.Context, msg *bridgev2.Matri
 
 	_, err = tc.client.API().MessagesToggleDialogPin(ctx, &tg.MessagesToggleDialogPinRequest{
 		Pinned: slices.Contains(maps.Keys(msg.Content.Tags), event.RoomTagFavourite),
+		Peer:   &tg.InputDialogPeer{Peer: inputPeer},
+	})
+	return err
+}
+
+func (tc *TelegramClient) HandleMarkedUnread(ctx context.Context, msg *bridgev2.MatrixMarkedUnread) error {
+	if err := tc.clientInitialized.Wait(ctx); err != nil {
+		return err
+	}
+	inputPeer, topicID, err := tc.inputPeerForPortalID(ctx, msg.Portal.ID)
+	if err != nil {
+		return err
+	} else if topicID > 0 {
+		return fmt.Errorf("topics can't be marked as unread")
+	}
+	_, err = tc.client.API().MessagesMarkDialogUnread(ctx, &tg.MessagesMarkDialogUnreadRequest{
+		Unread: msg.Content.Unread,
 		Peer:   &tg.InputDialogPeer{Peer: inputPeer},
 	})
 	return err
