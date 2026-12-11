@@ -61,28 +61,33 @@ func (tc *TelegramClient) selfLeaveChat(ctx context.Context, portalKey networkid
 	if err != nil {
 		return err
 	}
+	ctx = context.WithoutCancel(ctx)
 	if peerType == ids.PeerTypeChannel {
 		tc.updatesManager.RemoveChannel(id, reason)
-		topics, err := tc.main.Store.Topic.GetAll(context.WithoutCancel(ctx), id)
+		topics, err := tc.main.Store.Topic.GetAll(ctx, id)
 		if err != nil {
 			return err
 		}
 		for _, topicID := range topics {
-			res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatDelete{
-				EventMeta: simplevent.EventMeta{
-					Type:      bridgev2.RemoteEventChatDelete,
-					PortalKey: tc.makePortalKeyFromID(peerType, id, topicID),
-					Sender:    tc.mySender(),
-					LogContext: func(c zerolog.Context) zerolog.Context {
-						return c.AnErr("self_leave_reason", reason)
-					},
-				},
-				OnlyForMe: true,
-			})
-			if err = resultToError(res); err != nil {
+			if err = tc.queueSelfLeaveChatDelete(ctx, tc.makePortalKeyFromID(peerType, id, topicID), reason); err != nil {
 				return err
 			}
 		}
+	}
+	if err = tc.queueSelfLeaveChatDelete(ctx, portalKey, reason); err != nil {
+		return err
+	}
+	if peerType == ids.PeerTypeChannel {
+		return tc.queueSelfLeaveChatDelete(ctx, tc.makePortalKeyFromID(peerType, id, ids.TopicIDSpaceRoom), reason)
+	}
+	return nil
+}
+
+func (tc *TelegramClient) queueSelfLeaveChatDelete(ctx context.Context, portalKey networkid.PortalKey, reason error) error {
+	if portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey); err != nil {
+		return err
+	} else if portal == nil {
+		return nil
 	}
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatDelete{
 		EventMeta: simplevent.EventMeta{
@@ -95,27 +100,7 @@ func (tc *TelegramClient) selfLeaveChat(ctx context.Context, portalKey networkid
 		},
 		OnlyForMe: true,
 	})
-	if err = resultToError(res); err != nil {
-		return err
-	}
-	if peerType == ids.PeerTypeChannel {
-		// This is a no-op if there's no space portal
-		res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatDelete{
-			EventMeta: simplevent.EventMeta{
-				Type:      bridgev2.RemoteEventChatDelete,
-				PortalKey: tc.makePortalKeyFromID(peerType, id, ids.TopicIDSpaceRoom),
-				Sender:    tc.mySender(),
-				LogContext: func(c zerolog.Context) zerolog.Context {
-					return c.AnErr("self_leave_reason", reason)
-				},
-			},
-			OnlyForMe: true,
-		})
-		if err = resultToError(res); err != nil {
-			return err
-		}
-	}
-	return nil
+	return resultToError(res)
 }
 
 func (tc *TelegramClient) onNotChannelMember(ctx context.Context, channelID int64) error {
