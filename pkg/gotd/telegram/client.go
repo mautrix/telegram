@@ -109,6 +109,9 @@ type Client struct {
 	sessions    map[int]*pool.SyncSession
 	sessionsMux sync.Mutex
 
+	dialBackoffs    map[int]*pool.DialBackoff
+	dialBackoffsMux sync.Mutex
+
 	// Wrappers for external world, like logs or PRNG.
 	rand  io.Reader   // immutable
 	log   *zap.Logger // immutable
@@ -257,6 +260,7 @@ func (c *Client) init() {
 	c.restart = make(chan struct{})
 	c.migration = make(chan struct{}, 1)
 	c.sessions = map[int]*pool.SyncSession{}
+	c.dialBackoffs = map[int]*pool.DialBackoff{}
 	c.subConns = map[int]CloseInvoker{}
 	c.invoker = chainMiddlewares(InvokeFunc(c.invokeDirect), c.mw...)
 	c.tg = tg.NewClient(c.invoker)
