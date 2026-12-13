@@ -924,6 +924,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 	}
 	requiredLevel := max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted))
 	if member.PowerLevel == nil {
+		tc.logForbiddenSenderRestrictions(ctx, &log, sendErr.Portal, inputChannel, participant, "participant has no power level")
 		return false
 	}
 	var powerLevels *bridgev2.PowerLevelOverrides
@@ -966,6 +967,12 @@ func (tc *TelegramClient) logForbiddenSenderRestrictions(ctx context.Context, lo
 	} else {
 		evt.Int("room_events_default", pl.EventsDefault)
 	}
+	snapshotKey := "full-channel:" + string(portal.ID)
+	if prev, ok := tc.forbiddenSenderChecks.Get(snapshotKey); ok && time.Since(prev) < time.Hour {
+		evt.Bool("full_channel_skipped", true).Msg("Telegram accepted a message from a sender the room doesn't allow")
+		return
+	}
+	tc.forbiddenSenderChecks.Set(snapshotKey, time.Now())
 	fullChat, err := APICallWithUpdates(ctx, tc, func() (*tg.MessagesChatFull, error) {
 		return tc.client.API().ChannelsGetFullChannel(ctx, inputChannel)
 	})
