@@ -973,8 +973,10 @@ func (tc *TelegramClient) logForbiddenSenderRestrictions(ctx context.Context, lo
 		return
 	}
 	tc.forbiddenSenderChecks.Set(snapshotKey, time.Now())
-	fullChat, err := APICallWithUpdates(ctx, tc, func() (*tg.MessagesChatFull, error) {
-		return tc.client.API().ChannelsGetFullChannel(ctx, inputChannel)
+	fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	fullChat, err := APICallWithUpdates(fetchCtx, tc, func() (*tg.MessagesChatFull, error) {
+		return tc.client.API().ChannelsGetFullChannel(fetchCtx, inputChannel)
 	})
 	if err != nil {
 		evt.AnErr("full_channel_error", err)
