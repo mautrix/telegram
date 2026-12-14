@@ -193,7 +193,7 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 			} else {
 				return nil, nil
 			}
-			chatInfo, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", chatInfoClass)
+			chatInfo, mfm, err := tc.wrapChatInfo(ctx, portal, portal.ID, chatInfoClass)
 			if err == nil && portal.MXID == "" {
 				err = tc.fillChannelMembers(ctx, mfm, chatInfo.Members)
 			}

@@ -131,7 +131,35 @@ type memberFetchMeta struct {
 	SelfUnrestrictedByBoosts bool
 }
 
-func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, portalExists bool, rawChat tg.ChatClass) (*bridgev2.ChatInfo, *memberFetchMeta, error) {
+func (tc *TelegramClient) isSelfBoostUnrestricted(ctx context.Context, channelID int64, portal *bridgev2.Portal) bool {
+	if unrestricted, ok := tc.selfBoostUnrestricted.Get(channelID); ok {
+		return unrestricted
+	}
+	if portal != nil && portal.Metadata.(*PortalMetadata).BoostUnrestricted[tc.telegramUserID] {
+		return true
+	}
+	if portal != nil {
+		if _, _, topicID, err := ids.ParsePortalID(portal.ID); err == nil && topicID > 0 {
+			if mainPortal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0)); err == nil && mainPortal != nil {
+				return mainPortal.Metadata.(*PortalMetadata).BoostUnrestricted[tc.telegramUserID]
+			}
+		}
+	}
+	return false
+}
+
+func (tc *TelegramClient) applySelfBoostUnrestrict(mfm *memberFetchMeta, members *bridgev2.ChatMemberList) {
+	if !mfm.SelfUnrestrictedByBoosts {
+		return
+	}
+	if self, ok := members.MemberMap[tc.userID]; ok && (self.PowerLevel == nil || *self.PowerLevel < *otherPowerLevel) {
+		self.PowerLevel = otherPowerLevel
+		members.MemberMap.Set(self)
+	}
+}
+
+func (tc *TelegramClient) wrapChatInfo(ctx context.Context, portal *bridgev2.Portal, portalID networkid.PortalID, rawChat tg.ChatClass) (*bridgev2.ChatInfo, *memberFetchMeta, error) {
+	portalExists := portal != nil && portal.MXID != ""
 	info := bridgev2.ChatInfo{
 		Type:        ptr.Ptr(database.RoomTypeDefault),
 		CanBackfill: !tc.metadata.IsBot,
@@ -172,6 +200,9 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, portalExists
 			ownPL = creatorPowerLevel
 		} else if rights, isAdmin := chat.GetAdminRights(); isAdmin {
 			ownPL = adminRightsToPowerLevel(rights)
+		} else if !chat.Broadcast && tc.isSelfBoostUnrestricted(ctx, chat.ID, portal) {
+			ownPL = otherPowerLevel
+			mfm.SelfUnrestrictedByBoosts = true
 		} else {
 			ownPL = anyonePowerLevel
 		}
@@ -244,6 +275,9 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, portalExists
 		changed = meta.SetIsCommunity(isCommunity) || changed
 		changed = meta.SetIsForumGeneral(isForumGeneral) || changed
 		changed = meta.SetEditTimeLimit(tc.telegramUserID, editTimeLimit) || changed
+		if isMegagroup {
+			changed = meta.SetBoostUnrestricted(tc.telegramUserID, mfm.SelfUnrestrictedByBoosts) || changed
+		}
 		if info.Members.TotalMemberCount != 0 && meta.ParticipantsCount != info.Members.TotalMemberCount {
 			meta.ParticipantsCount = info.Members.TotalMemberCount
 			changed = true
@@ -293,6 +327,7 @@ func (tc *TelegramClient) getChannelParticipants(ctx context.Context, req *tg.Ch
 }
 
 func (tc *TelegramClient) fillChannelMembers(ctx context.Context, mfm *memberFetchMeta, info *bridgev2.ChatMemberList) error {
+	defer tc.applySelfBoostUnrestrict(mfm, info)
 	if mfm.Input == nil || (mfm.IsBroadcast && !tc.main.Config.MemberList.SyncBroadcastChannels) {
 		return nil
 	} else if mfm.ParticipantsHidden {
@@ -397,6 +432,7 @@ func (tc *TelegramClient) fillTopicMembers(ctx context.Context, channelID int64,
 	}
 	maps.Copy(info.MemberMap, cached.members)
 	info.IsFull = cached.isFull
+	tc.applySelfBoostUnrestrict(mfm, info)
 	return nil
 }
 
@@ -505,7 +541,13 @@ func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portal *bridgev2
 		return nil, nil, fmt.Errorf("chat ID %d not found in full chat", fullChat.FullChat.GetID())
 	}
 
-	info, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", chat)
+	if typedFullChat, ok := fullChat.FullChat.(*tg.ChannelFull); ok {
+		if ch, isChannel := chat.(*tg.Channel); isChannel {
+			tc.selfBoostUnrestricted.Set(ch.ID, !ch.Broadcast && typedFullChat.BoostsUnrestrict > 0 && typedFullChat.BoostsApplied >= typedFullChat.BoostsUnrestrict)
+		}
+	}
+
+	info, mfm, err := tc.wrapChatInfo(ctx, portal, portal.ID, chat)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -585,7 +627,6 @@ func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portal *bridgev2
 			linkedChannelMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(linkedChatID))
 			info.Members.PowerLevels.SetExtraUser(linkedChannelMXID, *postMessagesPowerLevel)
 		}
-		mfm.SelfUnrestrictedByBoosts = !mfm.IsBroadcast && typedFullChat.BoostsUnrestrict > 0 && typedFullChat.BoostsApplied >= typedFullChat.BoostsUnrestrict
 	case *tg.CommunityFull:
 	}
 
@@ -747,7 +788,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 			if err != nil {
 				return nil, err
 			}
-			info, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", channel)
+			info, mfm, err := tc.wrapChatInfo(ctx, portal, portal.ID, channel)
 			if err != nil {
 				return nil, err
 			}
@@ -774,12 +815,6 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 		err = tc.fillChannelMembers(ctx, mfm, info.Members)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
-		}
-		if mfm.SelfUnrestrictedByBoosts {
-			if self, ok := info.Members.MemberMap[tc.userID]; ok && (self.PowerLevel == nil || *self.PowerLevel < *otherPowerLevel) {
-				self.PowerLevel = otherPowerLevel
-				info.Members.MemberMap.Set(self)
-			}
 		}
 		return info, nil
 	default:
@@ -834,7 +869,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 	if !errors.Is(sendErr.Err, mautrix.MForbidden) {
 		return false
 	}
-	peerType, chatID, _, err := ids.ParsePortalID(sendErr.Portal.ID)
+	peerType, chatID, topicID, err := ids.ParsePortalID(sendErr.Portal.ID)
 	if err != nil || (peerType != ids.PeerTypeChannel && peerType != ids.PeerTypeChat) {
 		return false
 	}
@@ -880,6 +915,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 	switch {
 	case peerType == ids.PeerTypeChat:
 		if prev, ok := tc.forbiddenSenderChecks.Get(portalCheckKey); ok && time.Since(prev) < 10*time.Minute {
+			tc.forbiddenSenderChecks.Delete(checkKey)
 			return false
 		}
 		tc.forbiddenSenderChecks.Set(portalCheckKey, time.Now())
@@ -946,6 +982,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 			}
 		}
 		var powerLevels *bridgev2.PowerLevelOverrides
+		var extraUpdates bridgev2.ExtraUpdater[*bridgev2.Portal]
 		if !ok || member.PowerLevel == nil || *member.PowerLevel < requiredLevel {
 			if (ok && member.PowerLevel != nil && *member.PowerLevel < 0) || ((!ok || member.PowerLevel == nil) && currentUserLevel < 0) {
 				return false
@@ -960,8 +997,29 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 				return false
 			}
 			powerLevels = info.Members.PowerLevels
+			extraUpdates = info.ExtraUpdates
 			if refreshed, hasRefreshed := info.Members.MemberMap[ghostID]; hasRefreshed && refreshed.PowerLevel != nil && (member.PowerLevel == nil || *refreshed.PowerLevel > *member.PowerLevel) {
+				member = refreshed
 				members.Set(refreshed)
+			}
+			if topicID > 0 && userID == tc.telegramUserID && requiredLevel < *manageTopicsPowerLevel &&
+				(powerLevels == nil || powerLevels.EventsDefault == nil || *powerLevels.EventsDefault > 0) &&
+				(member.PowerLevel == nil || *member.PowerLevel < *otherPowerLevel) {
+				if fullChat, err := APICallWithUpdates(ctx, tc, func() (*tg.MessagesChatFull, error) {
+					return tc.client.API().ChannelsGetFullChannel(ctx, inputChannel)
+				}); err == nil {
+					if cf, isChannelFull := fullChat.FullChat.(*tg.ChannelFull); isChannelFull {
+						unrestricted := cf.BoostsUnrestrict > 0 && cf.BoostsApplied >= cf.BoostsUnrestrict
+						tc.selfBoostUnrestricted.Set(chatID, unrestricted)
+						if unrestricted {
+							self := tc.mySender()
+							members.Set(bridgev2.ChatMember{EventSender: self, PowerLevel: otherPowerLevel})
+							extraUpdates = bridgev2.MergeExtraUpdaters(extraUpdates, func(ctx context.Context, portal *bridgev2.Portal) bool {
+								return portal.Metadata.(*PortalMetadata).SetBoostUnrestricted(tc.telegramUserID, true)
+							})
+						}
+					}
+				}
 			}
 		}
 		log.Debug().
@@ -969,7 +1027,8 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 			Bool("refreshing_room_power_levels", powerLevels != nil).
 			Msg("Updating power levels after homeserver rejected message")
 		updatedInfo = &bridgev2.ChatInfo{
-			Members: &bridgev2.ChatMemberList{MemberMap: members, PowerLevels: powerLevels},
+			Members:      &bridgev2.ChatMemberList{MemberMap: members, PowerLevels: powerLevels},
+			ExtraUpdates: extraUpdates,
 		}
 	}
 	sendErr.Portal.UpdateInfo(ctx, updatedInfo, tc.userLogin, nil, time.Time{})
