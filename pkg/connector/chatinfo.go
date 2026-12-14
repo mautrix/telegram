@@ -124,10 +124,11 @@ func (tc *TelegramClient) getDMChatInfo(userID int64) (*bridgev2.ChatInfo, error
 }
 
 type memberFetchMeta struct {
-	Input              *tg.InputChannel
-	IsBroadcast        bool
-	ParticipantsHidden bool
-	IsForum            bool
+	Input                    *tg.InputChannel
+	IsBroadcast              bool
+	ParticipantsHidden       bool
+	IsForum                  bool
+	SelfUnrestrictedByBoosts bool
 }
 
 func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, portalExists bool, rawChat tg.ChatClass) (*bridgev2.ChatInfo, *memberFetchMeta, error) {
@@ -273,6 +274,8 @@ func (tc *TelegramClient) overrideChatInfoWithTopic(info *bridgev2.ChatInfo, cha
 	info.Name = ptr.Ptr(topic.Title + " - " + *info.Name)
 	if topic.Closed {
 		info.Members.PowerLevels.EventsDefault = manageTopicsPowerLevel
+		info.Members.PowerLevels.SetEvent(event.EventSticker, *manageTopicsPowerLevel)
+		info.Members.PowerLevels.SetEvent(event.EventUnstablePollStart, *manageTopicsPowerLevel)
 		anonymousAdminMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(channelID))
 		info.Members.PowerLevels.SetExtraUser(anonymousAdminMXID, *manageTopicsPowerLevel)
 	}
@@ -582,12 +585,7 @@ func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portal *bridgev2
 			linkedChannelMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(linkedChatID))
 			info.Members.PowerLevels.SetExtraUser(linkedChannelMXID, *postMessagesPowerLevel)
 		}
-		if !mfm.IsBroadcast && typedFullChat.BoostsUnrestrict > 0 && typedFullChat.BoostsApplied >= typedFullChat.BoostsUnrestrict {
-			if self, ok := info.Members.MemberMap[tc.userID]; ok && (self.PowerLevel == nil || *self.PowerLevel < *otherPowerLevel) {
-				self.PowerLevel = otherPowerLevel
-				info.Members.MemberMap.Set(self)
-			}
-		}
+		mfm.SelfUnrestrictedByBoosts = !mfm.IsBroadcast && typedFullChat.BoostsUnrestrict > 0 && typedFullChat.BoostsApplied >= typedFullChat.BoostsUnrestrict
 	case *tg.CommunityFull:
 	}
 
@@ -776,6 +774,12 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 		err = tc.fillChannelMembers(ctx, mfm, info.Members)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
+		}
+		if mfm.SelfUnrestrictedByBoosts {
+			if self, ok := info.Members.MemberMap[tc.userID]; ok && (self.PowerLevel == nil || *self.PowerLevel < *otherPowerLevel) {
+				self.PowerLevel = otherPowerLevel
+				info.Members.MemberMap.Set(self)
+			}
 		}
 		return info, nil
 	default:

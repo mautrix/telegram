@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -1825,6 +1826,14 @@ func (tc *TelegramClient) preserveClosedTopicPowerLevels(plo *bridgev2.PowerLeve
 	extraUsers := copied.ExtraUsers
 	copied.EventsDefault = nil
 	copied.ExtraUsers = nil
+	copied.Events = maps.Clone(plo.Events)
+	guardedEvents := make(map[event.Type]int, 2)
+	for _, evtType := range []event.Type{event.EventSticker, event.EventUnstablePollStart} {
+		if level, ok := copied.Events[evtType]; ok {
+			guardedEvents[evtType] = level
+			delete(copied.Events, evtType)
+		}
+	}
 	copied.Custom = func(content *event.PowerLevelsEventContent) bool {
 		if content.EventsDefault == *manageTopicsPowerLevel {
 			return false
@@ -1835,6 +1844,9 @@ func (tc *TelegramClient) preserveClosedTopicPowerLevels(plo *bridgev2.PowerLeve
 			changed = true
 		}
 		actor := tc.main.Bridge.Bot.GetMXID()
+		for evtType, level := range guardedEvents {
+			changed = content.EnsureEventLevelAs(actor, evtType, level) || changed
+		}
 		for userID, level := range extraUsers {
 			changed = content.EnsureUserLevelAs(actor, userID, level) || changed
 		}
