@@ -532,6 +532,8 @@ func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portalID network
 					}
 				}
 			}
+		} else {
+			newAllowedReactions = []string{}
 		}
 		if ttl, ok := rfc.GetTTLPeriod(); ok {
 			info.Disappear = &database.DisappearingSetting{
