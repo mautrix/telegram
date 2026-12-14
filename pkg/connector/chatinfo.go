@@ -820,7 +820,7 @@ func (tc *TelegramClient) getDMPowerLevels() *bridgev2.PowerLevelOverrides {
 }
 
 func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *bridgev2.MatrixSendError) bool {
-	if !errors.Is(sendErr.Err, mautrix.MForbidden) || !sendErr.Portal.Metadata.(*PortalMetadata).IsSuperGroup {
+	if !errors.Is(sendErr.Err, mautrix.MForbidden) {
 		return false
 	}
 	peerType, channelID, topicID, err := ids.ParsePortalID(sendErr.Portal.ID)
@@ -832,7 +832,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		return false
 	}
 	senderType, userID, err := ids.ParseUserID(ghostID)
-	if err != nil {
+	if err != nil || ((senderType != ids.PeerTypeChannel || userID != channelID) && !sendErr.Portal.Metadata.(*PortalMetadata).IsSuperGroup) {
 		return false
 	}
 	checkKey := fmt.Sprintf("%s/%s", sendErr.Portal.ID, ghostID)
