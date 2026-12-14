@@ -68,8 +68,7 @@ type PortalMetadata struct {
 	FullSynced        bool          `json:"full_synced,omitempty"`
 	ParticipantsCount int           `json:"member_count,omitempty"`
 
-	EditTimeLimit     map[int64]bool `json:"edit_time_limit,omitempty"`
-	BoostUnrestricted map[int64]bool `json:"boost_unrestricted,omitempty"`
+	EditTimeLimit map[int64]bool `json:"edit_time_limit,omitempty"`
 
 	SponsoredMessagePollTS    jsontime.Unix       `json:"sponsored_message_poll_ts,omitzero"`
 	SponsoredMessageEventID   id.EventID          `json:"sponsored_message_event_id,omitempty"`
@@ -106,23 +105,6 @@ func (pm *PortalMetadata) SetEditTimeLimit(userID int64, hasEditTimeLimit bool) 
 		delete(editTimeLimit, userID)
 	}
 	pm.EditTimeLimit = editTimeLimit
-	return true
-}
-
-func (pm *PortalMetadata) SetBoostUnrestricted(userID int64, unrestricted bool) (changed bool) {
-	if pm.BoostUnrestricted[userID] == unrestricted {
-		return false
-	}
-	boostUnrestricted := maps.Clone(pm.BoostUnrestricted)
-	if unrestricted {
-		if boostUnrestricted == nil {
-			boostUnrestricted = make(map[int64]bool)
-		}
-		boostUnrestricted[userID] = true
-	} else {
-		delete(boostUnrestricted, userID)
-	}
-	pm.BoostUnrestricted = boostUnrestricted
 	return true
 }
 
