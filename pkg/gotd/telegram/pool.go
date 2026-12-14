@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/go-faster/errors"
 	"go.uber.org/zap"
 
@@ -33,9 +34,25 @@ func (c *Client) createPool(dc int, max int64, creator func() pool.Conn) (*pool.
 	p := pool.NewDC(c.ctx, dc, creator, pool.DCOptions{
 		Logger:             c.log.Named("pool").With(zap.Int("dc_id", dc)),
 		MaxOpenConnections: max,
+		DialBackoff:        c.dialBackoff(dc),
 	})
 
 	return p, nil
+}
+
+func (c *Client) dialBackoff(dc int) *pool.DialBackoff {
+	c.dialBackoffsMux.Lock()
+	defer c.dialBackoffsMux.Unlock()
+	b, ok := c.dialBackoffs[dc]
+	if !ok {
+		var bo backoff.BackOff
+		if c.newConnBackoff != nil {
+			bo = c.newConnBackoff()
+		}
+		b = pool.NewDialBackoff(bo)
+		c.dialBackoffs[dc] = b
+	}
+	return b
 }
 
 // Pool creates new multi-connection invoker to current DC.
