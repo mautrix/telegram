@@ -192,7 +192,7 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 			} else {
 				return nil, nil
 			}
-			chatInfo, mfm, err := tc.wrapChatInfo(portal.ID, chatInfoClass)
+			chatInfo, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", chatInfoClass)
 			if err == nil && portal.MXID == "" {
 				err = tc.fillChannelMembers(ctx, mfm, chatInfo.Members)
 			}
@@ -1819,13 +1819,65 @@ func (tc *TelegramClient) onPinnedDialogs(ctx context.Context, e tg.Entities, ms
 	return tc.userLogin.Save(ctx)
 }
 
+func (tc *TelegramClient) preserveClosedTopicPowerLevels(plo *bridgev2.PowerLevelOverrides) *bridgev2.PowerLevelOverrides {
+	copied := *plo
+	eventsDefault := copied.EventsDefault
+	extraUsers := copied.ExtraUsers
+	copied.EventsDefault = nil
+	copied.ExtraUsers = nil
+	copied.Custom = func(content *event.PowerLevelsEventContent) bool {
+		if content.EventsDefault == *manageTopicsPowerLevel {
+			return false
+		}
+		var changed bool
+		if eventsDefault != nil && content.EventsDefault != *eventsDefault {
+			content.EventsDefault = *eventsDefault
+			changed = true
+		}
+		actor := tc.main.Bridge.Bot.GetMXID()
+		for userID, level := range extraUsers {
+			changed = content.EnsureUserLevelAs(actor, userID, level) || changed
+		}
+		return changed
+	}
+	return &copied
+}
+
 func (tc *TelegramClient) onChatDefaultBannedRights(ctx context.Context, entities tg.Entities, update *tg.UpdateChatDefaultBannedRights) error {
-	// TODO update all topic portals
+	var entity tg.ChatClass
+	var channelID int64
+	switch peer := update.Peer.(type) {
+	case *tg.PeerChat:
+		if chat, ok := entities.Chats[peer.ChatID]; ok {
+			entity = chat
+		} else {
+			entity = &tg.Chat{ID: peer.ChatID}
+		}
+	case *tg.PeerChannel:
+		channelID = peer.ChannelID
+		if channel, ok := entities.Channels[peer.ChannelID]; ok {
+			entity = channel
+		} else {
+			isSuperGroup := true
+			if portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, tc.makePortalKeyFromPeer(update.Peer, 0)); err == nil && portal != nil {
+				meta := portal.Metadata.(*PortalMetadata)
+				if meta.IsCommunity {
+					entity = &tg.Community{ID: peer.ChannelID}
+				} else {
+					isSuperGroup = meta.IsSuperGroup
+				}
+			}
+			if entity == nil {
+				entity = &tg.Channel{ID: peer.ChannelID, Megagroup: isSuperGroup}
+			}
+		}
+	}
+	powerLevels := tc.getPowerLevelOverridesFromBannedRights(entity, update.DefaultBannedRights)
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
 		ChatInfoChange: &bridgev2.ChatInfoChange{
 			ChatInfo: &bridgev2.ChatInfo{
 				Members: &bridgev2.ChatMemberList{
-					PowerLevels: tc.getPowerLevelOverridesFromBannedRights(entities.Chats[0], update.DefaultBannedRights),
+					PowerLevels: powerLevels,
 				},
 			},
 		},
@@ -1837,7 +1889,39 @@ func (tc *TelegramClient) onChatDefaultBannedRights(ctx context.Context, entitie
 			},
 		},
 	})
-	return resultToError(res)
+	if err := resultToError(res); err != nil || channelID == 0 {
+		return err
+	}
+	topics, err := tc.main.Store.Topic.GetAll(ctx, channelID)
+	if err != nil {
+		return err
+	}
+	if len(topics) == 0 {
+		return nil
+	}
+	topicPowerLevels := tc.preserveClosedTopicPowerLevels(powerLevels)
+	for _, topicID := range topics {
+		res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+			ChatInfoChange: &bridgev2.ChatInfoChange{
+				ChatInfo: &bridgev2.ChatInfo{
+					Members: &bridgev2.ChatMemberList{
+						PowerLevels: topicPowerLevels,
+					},
+				},
+			},
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventChatInfoChange,
+				PortalKey: tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, topicID),
+				LogContext: func(c zerolog.Context) zerolog.Context {
+					return c.Str("tg_event", "updateChatDefaultBannedRights").Int("topic_id", topicID)
+				},
+			},
+		})
+		if err = resultToError(res); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (tc *TelegramClient) onPeerBlocked(ctx context.Context, e tg.Entities, update *tg.UpdatePeerBlocked) error {
