@@ -1816,7 +1816,7 @@ func (tc *TelegramClient) HandleMatrixMembership(ctx context.Context, msg *bridg
 				err = errInvitePrivacyRestricted
 			}
 		case bridgev2.Join, bridgev2.Knock:
-			_, err = tc.client.API().ChannelsJoinChannel(ctx, inputChannel)
+			_, err = tc.client.API().ChannelsJoinChannel(ctx, &tg.ChannelsJoinChannelRequest{Channel: inputChannel})
 			err = tc.humaniseSendError(err)
 		case bridgev2.Leave, bridgev2.RetractKnock, bridgev2.RejectInvite:
 			_, err = tc.client.API().ChannelsLeaveChannel(ctx, inputChannel)

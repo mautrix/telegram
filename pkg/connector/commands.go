@@ -175,7 +175,7 @@ func fnJoin(ce *commands.Event) {
 			ce.Reply("Channel information not found in resolve response")
 			return
 		}
-		resp, err = t.client.API().ChannelsJoinChannel(ce.Ctx, inputChannel)
+		resp, err = t.client.API().ChannelsJoinChannel(ce.Ctx, &tg.ChannelsJoinChannelRequest{Channel: inputChannel})
 		if err != nil {
 			ce.Log.Err(err).Msg("Failed to join chat with invite link")
 			ce.Reply("Failed to join chat: %v", err)
