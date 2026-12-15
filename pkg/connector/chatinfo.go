@@ -906,7 +906,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		}
 		inputChannel := &tg.InputChannel{ChannelID: chatID, AccessHash: accessHash}
 		members := bridgev2.ChatMemberMap{}
-		if err = tc.fillChannelAdmins(ctx, inputChannel, members); err != nil {
+		if err := tc.fillChannelAdmins(ctx, inputChannel, members); err != nil {
 			log.Err(err).Msg("Failed to get admins to check forbidden sender")
 			members = bridgev2.ChatMemberMap{}
 		}
@@ -944,6 +944,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 				return false
 			}
 			if prev, ok := tc.forbiddenSenderChecks.Get(portalCheckKey); ok && time.Since(prev) < 10*time.Minute {
+				tc.forbiddenSenderChecks.Delete(checkKey)
 				return false
 			}
 			tc.forbiddenSenderChecks.Set(portalCheckKey, time.Now())
@@ -953,13 +954,22 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 				return false
 			}
 			powerLevels = info.Members.PowerLevels
+			if !ok {
+				if fallbackMember, hasFallback := info.Members.MemberMap[ghostID]; hasFallback && fallbackMember.PowerLevel != nil {
+					members.Set(fallbackMember)
+				}
+			}
 		}
 		log.Debug().
 			Int("member_count", len(members)).
 			Bool("refreshing_room_power_levels", powerLevels != nil).
 			Msg("Updating power levels after homeserver rejected message")
 		updatedInfo = &bridgev2.ChatInfo{
-			Members: &bridgev2.ChatMemberList{MemberMap: members, PowerLevels: powerLevels},
+			Members: &bridgev2.ChatMemberList{
+				MemberMap:                  members,
+				PowerLevels:                powerLevels,
+				ExcludeChangesFromTimeline: true,
+			},
 		}
 	}
 	sendErr.Portal.UpdateInfo(ctx, updatedInfo, tc.userLogin, nil, time.Time{})

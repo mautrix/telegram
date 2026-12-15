@@ -433,7 +433,7 @@ func (tc *TelegramClient) syncNormalDialog(
 		switch channel := chats[peer.ChannelID].(type) {
 		case *tg.Channel:
 			var mfm *memberFetchMeta
-			chatInfo, mfm, err = tc.wrapChatInfo(portal.ID, portal.MXID != "", channel)
+			chatInfo, mfm, err = tc.wrapChatInfo(portal.ID, portal.RoomCreated.IsSet(), channel)
 			if err != nil {
 				log.Warn().Err(err).Msg("Failed to wrap channel info")
 				return nil
@@ -698,7 +698,7 @@ func (tc *TelegramClient) syncCommunityDialog(ctx context.Context, dialog *tg.Di
 	var chatInfo *bridgev2.ChatInfo
 	switch channel := chats[dialog.CommunityID].(type) {
 	case *tg.Community:
-		chatInfo, _, err = tc.wrapChatInfo(portal.ID, portal.MXID != "", channel)
+		chatInfo, _, err = tc.wrapChatInfo(portal.ID, portal.RoomCreated.IsSet(), channel)
 		if err != nil {
 			log.Warn().Err(err).Msg("Failed to wrap community info")
 			return nil
