@@ -1025,6 +1025,17 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 		}
 	}
 
+	// Generated filenames only have second precision, so items of the same
+	// album would all get the same name. The album index is looked up lazily
+	// because it may require an API call.
+	var albumSuffix *string
+	mediaFileName := func(mediaType string) string {
+		if albumSuffix == nil {
+			albumSuffix = ptr.Ptr(tc.albumFileNameSuffix(ctx, msg))
+		}
+		return telegramMediaFileName(mediaType, msg.Date) + *albumSuffix
+	}
+
 	// Determine the filename and some other information
 	switch msgMedia := msgMedia.(type) {
 	case *tg.MessageMediaPhoto:
@@ -1032,7 +1043,7 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 		if content.BeeperViewLimited != nil {
 			content.Body = "disappearing_image"
 		} else {
-			content.Body = telegramMediaFileName("IMG", msg.Date)
+			content.Body = mediaFileName("IMG")
 		}
 		photo, ok := msgMedia.Photo.(*tg.Photo)
 		if !ok {
@@ -1050,7 +1061,7 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 			if content.BeeperViewLimited != nil {
 				content.Body = "disappearing_live_photo"
 			} else {
-				content.Body = telegramMediaFileName("VID", msg.Date)
+				content.Body = mediaFileName("VID")
 			}
 			telegramMediaID = video.GetID()
 			extraInfo["fi.mau.telegram.live_photo"] = true
@@ -1099,7 +1110,8 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 		telegramMediaID = document.GetID()
 
 		content.MsgType = event.MsgFile
-		defaultFileName := telegramMediaFileName("FILE", msg.Date)
+		// Lazy so documents with a real filename never trigger an album lookup
+		defaultFileName := func() string { return mediaFileName("FILE") }
 
 		for _, attr := range document.GetAttributes() {
 			switch a := attr.(type) {
@@ -1111,9 +1123,9 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 				}
 			case *tg.DocumentAttributeVideo:
 				if a.RoundMessage {
-					defaultFileName = telegramMediaFileName("ROUND", msg.Date)
+					defaultFileName = func() string { return mediaFileName("ROUND") }
 				} else if !isVideoGif { // gifs also have the video attribute
-					defaultFileName = telegramMediaFileName("VID", msg.Date)
+					defaultFileName = func() string { return mediaFileName("VID") }
 				}
 				isVideo = true
 				content.MsgType = event.MsgVideo
@@ -1136,17 +1148,17 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 					}
 				}
 				if a.Voice {
-					defaultFileName = "Voice message"
+					defaultFileName = func() string { return "Voice message" }
 					content.MSC3245Voice = &event.MSC3245Voice{}
 				} else {
-					defaultFileName = telegramMediaFileName("AUD", msg.Date)
+					defaultFileName = func() string { return mediaFileName("AUD") }
 				}
 			case *tg.DocumentAttributeImageSize:
 				transferer = transferer.WithImageSize(a)
 				if content.MsgType == event.MsgFile && !isSticker {
 					content.MsgType = event.MsgImage
 					extra["fi.mau.telegram.force_document"] = true
-					defaultFileName = telegramMediaFileName("IMG", msg.Date)
+					defaultFileName = func() string { return mediaFileName("IMG") }
 				}
 			case *tg.DocumentAttributeSticker:
 				isSticker = true
@@ -1162,7 +1174,7 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 			case *tg.DocumentAttributeAnimated:
 				isVideoGif = true
 				extraInfo["fi.mau.telegram.gif"] = true
-				defaultFileName = telegramMediaFileName("GIF", msg.Date)
+				defaultFileName = func() string { return mediaFileName("GIF") }
 			}
 		}
 
@@ -1170,7 +1182,7 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 			if content.Body != "" {
 				content.FileName = content.Body
 			} else {
-				content.Body = defaultFileName
+				content.Body = defaultFileName()
 			}
 		}
 
