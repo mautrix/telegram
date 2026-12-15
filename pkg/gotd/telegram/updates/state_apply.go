@@ -73,6 +73,14 @@ func (s *internalState) applyCombined(ctx context.Context, comb *tg.UpdatesCombi
 			if err := s.handlePts(ctx, pts, ptsCount, u, ents); err != nil {
 				return false, err
 			}
+			continue
+		}
+
+		if qts, ok := tg.IsQtsUpdate(u); ok {
+			if err := s.handleQts(ctx, qts, u, ents); err != nil {
+				return false, err
+			}
+			continue
 		}
 
 		if channelID, pts, ptsCount, ok, err := tg.IsChannelPtsUpdate(u); ok {
@@ -89,12 +97,6 @@ func (s *internalState) applyCombined(ctx context.Context, comb *tg.UpdatesCombi
 			}
 		} else {
 			nonChannelUpdates = append(nonChannelUpdates, u)
-		}
-
-		if qts, ok := tg.IsQtsUpdate(u); ok {
-			if err := s.handleQts(ctx, qts, u, ents); err != nil {
-				return false, err
-			}
 		}
 	}
 
