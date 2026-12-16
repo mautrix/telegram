@@ -130,7 +130,7 @@ type memberFetchMeta struct {
 	IsForum            bool
 }
 
-func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, portalExists bool, rawChat tg.ChatClass) (*bridgev2.ChatInfo, *memberFetchMeta, error) {
+func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, portalExists, boostsUnrestrict bool, rawChat tg.ChatClass) (*bridgev2.ChatInfo, *memberFetchMeta, error) {
 	info := bridgev2.ChatInfo{
 		Type:        ptr.Ptr(database.RoomTypeDefault),
 		CanBackfill: !tc.metadata.IsBot,
@@ -149,7 +149,7 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, portalExists
 		info.Name = &chat.Title
 		info.Members.TotalMemberCount = chat.ParticipantsCount
 		info.Avatar, avatarErr = tc.convertChatPhoto(chat.AsInputPeer(), chat.Photo)
-		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights)
+		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights, false)
 		left = chat.Left
 		if chat.Creator {
 			ownPL = creatorPowerLevel
@@ -166,7 +166,7 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, portalExists
 		isMegagroup = chat.Megagroup
 		editTimeLimit = hasEditTimeLimit(chat)
 		info.Avatar, avatarErr = tc.convertChatPhoto(chat.AsInputPeer(), chat.Photo)
-		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights)
+		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights, boostsUnrestrict)
 		if chat.Creator {
 			ownPL = creatorPowerLevel
 		} else if rights, isAdmin := chat.GetAdminRights(); isAdmin {
@@ -219,7 +219,7 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, portalExists
 			ChannelID:  chat.ID,
 			AccessHash: chat.AccessHash,
 		}, chat.Photo)
-		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights)
+		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights, false)
 		if chat.Creator {
 			ownPL = creatorPowerLevel
 		} else if rights, isAdmin := chat.GetAdminRights(); isAdmin {
@@ -504,7 +504,9 @@ func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portal *bridgev2
 		return nil, nil, fmt.Errorf("chat ID %d not found in full chat", fullChat.FullChat.GetID())
 	}
 
-	info, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", chat)
+	channelFull, isChannelFull := fullChat.FullChat.(*tg.ChannelFull)
+	boostsUnrestrict := isChannelFull && channelFull.BoostsUnrestrict > 0
+	info, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", boostsUnrestrict, chat)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -552,6 +554,9 @@ func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portal *bridgev2
 		reactionUpdater(newAllowedReactions),
 		markFullSynced,
 	)
+	if isChannelFull {
+		info.ExtraUpdates = bridgev2.MergeExtraUpdaters(info.ExtraUpdates, boostsUnrestrictUpdater(boostsUnrestrict))
+	}
 
 	switch typedFullChat := fullChat.FullChat.(type) {
 	case *tg.ChatFull:
@@ -605,6 +610,12 @@ func reactionUpdater(newAllowedReactions []string) bridgev2.ExtraUpdater[*bridge
 			return true
 		}
 		return false
+	}
+}
+
+func boostsUnrestrictUpdater(boostsUnrestrict bool) bridgev2.ExtraUpdater[*bridgev2.Portal] {
+	return func(ctx context.Context, portal *bridgev2.Portal) bool {
+		return portal.Metadata.(*PortalMetadata).SetBoostsUnrestrict(boostsUnrestrict)
 	}
 }
 
@@ -745,7 +756,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 			if err != nil {
 				return nil, err
 			}
-			info, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", channel)
+			info, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", tc.isBoostsUnrestrict(ctx, portal), channel)
 			if err != nil {
 				return nil, err
 			}
@@ -896,7 +907,8 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		powerLevels.SetExtraUser(sendErr.Intent.GetMXID(), max(requiredLevel, powerLevels.ExtraUsers[sendErr.Intent.GetMXID()]))
 		log.Debug().Int("required_level", requiredLevel).Msg("Updating power levels after homeserver rejected channel message")
 		updatedInfo = &bridgev2.ChatInfo{
-			Members: &bridgev2.ChatMemberList{PowerLevels: powerLevels},
+			Members:      &bridgev2.ChatMemberList{PowerLevels: powerLevels},
+			ExtraUpdates: info.ExtraUpdates,
 		}
 	default:
 		accessHash, err := tc.ScopedStore.GetAccessHash(ctx, ids.PeerTypeChannel, chatID)
@@ -939,6 +951,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 			}
 		}
 		var powerLevels *bridgev2.PowerLevelOverrides
+		var extraUpdates bridgev2.ExtraUpdater[*bridgev2.Portal]
 		if !ok || member.PowerLevel == nil || *member.PowerLevel < requiredLevel {
 			if (ok && member.PowerLevel != nil && *member.PowerLevel < 0) || ((!ok || member.PowerLevel == nil) && currentUserLevel < 0) {
 				return false
@@ -954,6 +967,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 				return false
 			}
 			powerLevels = info.Members.PowerLevels
+			extraUpdates = info.ExtraUpdates
 			if !ok {
 				if fallbackMember, hasFallback := info.Members.MemberMap[ghostID]; hasFallback && fallbackMember.PowerLevel != nil {
 					members.Set(fallbackMember)
@@ -970,6 +984,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 				PowerLevels:                powerLevels,
 				ExcludeChangesFromTimeline: true,
 			},
+			ExtraUpdates: extraUpdates,
 		}
 	}
 	sendErr.Portal.UpdateInfo(ctx, updatedInfo, tc.userLogin, nil, time.Time{})
@@ -997,7 +1012,21 @@ func isSendingDisabled(rights tg.ChatBannedRights) bool {
 		rights.SendPolls
 }
 
-func (tc *TelegramClient) getPowerLevelOverridesFromBannedRights(entity tg.ChatClass, dbr tg.ChatBannedRights) *bridgev2.PowerLevelOverrides {
+func (tc *TelegramClient) isBoostsUnrestrict(ctx context.Context, portal *bridgev2.Portal) bool {
+	peerType, channelID, topicID, err := ids.ParsePortalID(portal.ID)
+	if err != nil || peerType != ids.PeerTypeChannel {
+		return false
+	}
+	if topicID != 0 {
+		portal, err = tc.main.Bridge.GetExistingPortalByKey(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0))
+		if err != nil || portal == nil {
+			return false
+		}
+	}
+	return portal.Metadata.(*PortalMetadata).BoostsUnrestrict
+}
+
+func (tc *TelegramClient) getPowerLevelOverridesFromBannedRights(entity tg.ChatClass, dbr tg.ChatBannedRights, boostsUnrestrict bool) *bridgev2.PowerLevelOverrides {
 	var plo bridgev2.PowerLevelOverrides
 	plo.Ban = banUsersPowerLevel
 	plo.Kick = banUsersPowerLevel
@@ -1014,7 +1043,7 @@ func (tc *TelegramClient) getPowerLevelOverridesFromBannedRights(entity tg.ChatC
 	_, isCommunity := entity.(*tg.Community)
 	if isBroadcast {
 		plo.EventsDefault = postMessagesPowerLevel
-	} else if isSendingDisabled(dbr) {
+	} else if !boostsUnrestrict && isSendingDisabled(dbr) {
 		plo.EventsDefault = otherPowerLevel
 		if isChannel {
 			anonymousAdminMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(channel.ID))
@@ -1061,13 +1090,13 @@ func (tc *TelegramClient) getPowerLevelOverridesFromBannedRights(entity tg.ChatC
 	}
 
 	if !isBroadcast && !isCommunity {
-		if dbr.SendStickers {
+		if dbr.SendStickers && !boostsUnrestrict {
 			plo.Events[event.EventSticker] = *otherPowerLevel
 		} else {
 			plo.Events[event.EventSticker] = 0
 		}
 
-		if dbr.SendPolls {
+		if dbr.SendPolls && !boostsUnrestrict {
 			plo.Events[event.EventUnstablePollStart] = *otherPowerLevel
 		} else {
 			plo.Events[event.EventUnstablePollStart] = 0

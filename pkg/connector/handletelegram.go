@@ -193,7 +193,7 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 			} else {
 				return nil, nil
 			}
-			chatInfo, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", chatInfoClass)
+			chatInfo, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", tc.isBoostsUnrestrict(ctx, portal), chatInfoClass)
 			if err == nil && portal.MXID == "" {
 				err = tc.fillChannelMembers(ctx, mfm, chatInfo.Members)
 			}
@@ -1866,7 +1866,7 @@ func (evt *defaultBannedRightsEvent) GetChatInfoChange(ctx context.Context, port
 			}
 		}
 	}
-	powerLevels := evt.tc.getPowerLevelOverridesFromBannedRights(entity, evt.rights)
+	powerLevels := evt.tc.getPowerLevelOverridesFromBannedRights(entity, evt.rights, evt.tc.isBoostsUnrestrict(ctx, portal))
 	if evt.isTopic {
 		powerLevels = evt.tc.preserveClosedTopicPowerLevels(powerLevels)
 	}
