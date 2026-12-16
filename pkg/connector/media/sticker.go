@@ -23,6 +23,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/klauspost/compress/gzip"
 	"github.com/rs/zerolog"
@@ -114,6 +115,8 @@ type ConvertedSticker struct {
 	Size              int
 }
 
+const stickerConvertTimeout = 30 * time.Second
+
 func (c *AnimatedStickerConfig) convertWebm(ctx context.Context, src *os.File) *ConvertedSticker {
 	if !c.ConvertFromWebm || c.Target == "webm" || c.Target == "disable" {
 		return nil
@@ -123,6 +126,8 @@ func (c *AnimatedStickerConfig) convertWebm(ctx context.Context, src *os.File) *
 		log.Warn().Msg("Not converting webm sticker as ffmpeg is not installed")
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, stickerConvertTimeout)
+	defer cancel()
 	var newPath string
 	var err error
 	switch c.Target {
@@ -260,6 +265,8 @@ func (c *AnimatedStickerConfig) convert(ctx context.Context, src *os.File) *Conv
 		return nil
 	}
 	outputFilename := src.Name() + "." + c.Target
+	ctx, cancel := context.WithTimeout(ctx, stickerConvertTimeout)
+	defer cancel()
 
 	var thumbnailData []byte
 	var mimeType, thumbnailMIMEType string
