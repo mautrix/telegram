@@ -288,7 +288,13 @@ func (tc *TelegramClient) transferMediaToTelegram(ctx context.Context, content *
 		if sticker && (info.MimeType == "image/webp" || info.MimeType == "video/webm" || info.MimeType == "application/x-tgsticker") {
 			// no conversion necessary
 		} else if sticker && (info.MimeType == "image/png" || info.MimeType == "image/jpeg") {
-			if img, _, err := image.Decode(f); err != nil {
+			if cfg, _, err := image.DecodeConfig(f); err != nil {
+				return fmt.Errorf("%w: failed to decode sticker image config: %w", bridgev2.ErrMediaConvertFailed, err)
+			} else if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxStickerSourceSide || cfg.Height > maxStickerSourceSide {
+				return fmt.Errorf("%w: sticker image dimensions %dx%d are out of range", bridgev2.ErrMediaConvertFailed, cfg.Width, cfg.Height)
+			} else if _, err = f.Seek(0, io.SeekStart); err != nil {
+				return fmt.Errorf("%w: failed to seek sticker image file: %w", bridgev2.ErrMediaConvertFailed, err)
+			} else if img, _, err := image.Decode(f); err != nil {
 				return fmt.Errorf("%w: failed to decode sticker image: %w", bridgev2.ErrMediaConvertFailed, err)
 			} else if err = f.Truncate(0); err != nil {
 				return fmt.Errorf("%w: failed to truncate sticker image file: %w", bridgev2.ErrMediaConvertFailed, err)
