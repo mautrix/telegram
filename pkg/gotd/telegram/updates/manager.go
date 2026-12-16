@@ -170,18 +170,34 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 			hash, found, err := m.cfg.AccessHasher.GetChannelAccessHash(ctx, userID, channelID)
 			if err != nil {
 				return errors.Wrap(err, "get channel access hash")
-			} else if !found {
-				return nil
-			} else if isMember, err := m.checkParticipant(ctx, api, userID, channelID, hash); err != nil {
-				return fmt.Errorf("failed to check if user is participant: %w", err)
-			} else if !isMember {
-				leftChannels = append(leftChannels, channelID)
-				return nil
+			} else if found {
+				channels[channelID] = PtsAccessHashTuple{Pts: pts, AccessHash: hash}
 			}
-			channels[channelID] = PtsAccessHashTuple{Pts: pts, AccessHash: hash}
 			return nil
 		}); err != nil {
 			return err
+		}
+
+		var leftChannelsLock sync.Mutex
+		checkGroup, checkCtx := errgroup.WithContext(ctx)
+		checkGroup.SetLimit(8)
+		for channelID, tuple := range channels {
+			checkGroup.Go(func() error {
+				if isMember, err := m.checkParticipant(checkCtx, api, userID, channelID, tuple.AccessHash); err != nil {
+					return fmt.Errorf("failed to check if user is participant in channel %d: %w", channelID, err)
+				} else if !isMember {
+					leftChannelsLock.Lock()
+					leftChannels = append(leftChannels, channelID)
+					leftChannelsLock.Unlock()
+				}
+				return nil
+			})
+		}
+		if err := checkGroup.Wait(); err != nil {
+			return err
+		}
+		for _, channelID := range leftChannels {
+			delete(channels, channelID)
 		}
 
 		diffLim := diffLimitUser
