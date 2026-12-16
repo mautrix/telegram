@@ -1,3 +1,46 @@
+# v26.12
+
+* Updated Telegram API to layer 234.
+* Added automatic fixing for power levels to avoid messages being dropped due to
+  incorrect power levels on the Matrix side.
+* Added support for own read receipt sync in topic rooms.
+* Added full chat resyncs on read receipt.
+* Added support for bridging Matrix room topic changes into Telegram chat
+  descriptions.
+* Added textual fallbacks for various service messages from Telegram.
+* Added support for starting chats with arbitrary phone numbers.
+* Added quote fallback for cross-chat and story replies.
+* Added backfill of existing forum topics when syncing a new chat.
+* Added support for threads in bot DMs.
+* Added support for shared bridgev2 proxy config.
+  * The Telegram-specific config is still supported too, because the shared
+    config can't be used for MTProxy.
+* Removed `external_url` field on minigroup messages as the `t.me/c/...` links
+  don't actually work for those.
+* Changed pinned chat syncing to ignore pins in non-default folders.
+* Changed Telegram update handling to not stop even if a Telegram API error
+  bubbles up.
+* Changed chat member sync to list admins when the full list is hidden.
+* Changed ghost sync to allow removing avatars.
+  * This only applies when `contact_avatars` is enabled, as otherwise there's
+    no way to differentiate removed vs hidden avatars.
+* Changed Telegram user remove handling to not unban if the user is already
+  banned on the Matrix side.
+* Changed mute bridging to apply the default notification settings from Telegram
+  as well.
+  * If you have all chats muted by default on Telegram, but don't want that to
+    be bridged to Matrix, disable mute bridging entirely in the config.
+* Fixed handling read receipts from Matrix when the last message in the chat is
+  a call notice.
+* Fixed lack of HTML escaping on code block languages and link targets.
+* Fixed server time offset detection.
+* Fixed members joining via request not syncing immediately.
+* Fixed `start` attribute of rich text lists without an explicit start.
+* Fixed some user avatars not working properly with direct media.
+* Fixed `delete-chat` command not always deleting all history on Telegram.
+* Fixed edge cases where left channels could reappear if an update was queued
+  before the leave was processed.
+
 # v26.11
 
 * Added support for bridging polls.
