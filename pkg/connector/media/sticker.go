@@ -208,6 +208,8 @@ func CompressGZip(src *os.File) (replPath string, err error) {
 	return tempFile.Name(), nil
 }
 
+const maxExtractedLottieSize = 8 * 1024 * 1024
+
 func extractGZip(src *os.File) (*ConvertedSticker, error) {
 	reader, err := gzip.NewReader(src)
 	if err != nil {
@@ -223,8 +225,12 @@ func extractGZip(src *os.File) (*ConvertedSticker, error) {
 	defer func() {
 		_ = replFile.Close()
 	}()
-	n, err := io.Copy(replFile, reader)
+	n, err := io.Copy(replFile, io.LimitReader(reader, maxExtractedLottieSize+1))
+	if err == nil && n > maxExtractedLottieSize {
+		err = fmt.Errorf("extracted size is over %d bytes", maxExtractedLottieSize)
+	}
 	if err != nil {
+		_ = os.Remove(replFile.Name())
 		return nil, fmt.Errorf("failed to extract lottie gzip: %w", err)
 	}
 	return &ConvertedSticker{
