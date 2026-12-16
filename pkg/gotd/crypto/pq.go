@@ -4,6 +4,8 @@ import (
 	"crypto/rand"
 	"io"
 	"math/big"
+
+	"github.com/go-faster/errors"
 )
 
 // This piece of software can be found in multiple projects, referenced as "splitPQ":
@@ -26,6 +28,9 @@ import (
 
 // DecomposePQ decomposes pq into prime factors such that p < q.
 func DecomposePQ(pq *big.Int, randSource io.Reader) (p, q *big.Int, err error) { // nolint:gocognit
+	if pq.Cmp(big.NewInt(1)) <= 0 || pq.ProbablyPrime(20) {
+		return nil, nil, errors.New("pq is not a composite number")
+	}
 	var (
 		value0  = big.NewInt(0)
 		value1  = big.NewInt(1)
