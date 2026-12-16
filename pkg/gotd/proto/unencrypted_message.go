@@ -37,6 +37,9 @@ func (u *UnencryptedMessage) Decode(b *bin.Buffer) error {
 	if err != nil {
 		return err
 	}
+	if dataLen < 0 || int(dataLen) > b.Len() {
+		return &bin.InvalidLengthError{Length: int(dataLen), Where: "message data"}
+	}
 	u.MessageData = append(u.MessageData[:0], make([]byte, dataLen)...)
 	if err := b.ConsumeN(u.MessageData, int(dataLen)); err != nil {
 		return errors.Wrap(err, "consume payload")
