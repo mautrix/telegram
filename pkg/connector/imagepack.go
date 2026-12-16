@@ -123,6 +123,8 @@ func (tc *TelegramClient) fnUploadEmojiPack(ce *commands.Event) {
 	ce.Reply("Successfully synchronized %s", link)
 }
 
+const maxStickerSourceSide = 4096
+
 func resizeEmoji(src image.Image, size int) *image.RGBA {
 	resized := image.NewRGBA(image.Rect(0, 0, size, size))
 	bounds := src.Bounds()
@@ -228,6 +230,8 @@ func (tc *TelegramClient) synchronizeEmoji(
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to decode image config for %s: %w", shortcode, err)
+	} else if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxStickerSourceSide || cfg.Height > maxStickerSourceSide {
+		return nil, nil, fmt.Errorf("image dimensions %dx%d of %s are out of range", cfg.Width, cfg.Height, shortcode)
 	}
 	img.Info.Width = cfg.Width
 	img.Info.Height = cfg.Height
