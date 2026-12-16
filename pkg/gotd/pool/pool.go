@@ -216,6 +216,13 @@ retry:
 		conn := c.createConnection(id)
 		select {
 		case <-ctx.Done():
+			go func() {
+				select {
+				case <-conn.Ready():
+					c.release(conn)
+				case <-conn.Dead():
+				}
+			}()
 			return nil, ctx.Err()
 		case <-c.ctx.Done():
 			return nil, errors.Wrap(c.ctx.Err(), "DC closed")
