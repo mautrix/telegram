@@ -651,25 +651,23 @@ func addReplyContext(part *bridgev2.ConvertedMessagePart, sourceText, sourceHTML
 func (tc *TelegramClient) getFwdHeaderSource(ctx context.Context, fwd tg.MessageFwdHeader) (fwdFromText, fwdFromHTML string, err error) {
 	switch from := fwd.FromID.(type) {
 	case *tg.PeerUser:
-		user := tc.main.Bridge.GetCachedUserLoginByID(ids.MakeUserLoginID(from.UserID))
-		var mxid id.UserID
-		if user != nil {
-			mxid = user.UserMXID
-			fwdFromText = cmp.Or(user.RemoteName, user.UserMXID.String())
-		} else if ghost, err := tc.main.Bridge.GetGhostByID(ctx, ids.MakeUserID(from.UserID)); err != nil {
+		ghost, err := tc.main.Bridge.GetGhostByID(ctx, ids.MakeUserID(from.UserID))
+		if err != nil {
 			return "", "", err
-		} else {
-			if ghost.Name == "" {
-				info, err := tc.GetUserInfo(ctx, ghost)
-				if err != nil {
-					zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to get user info to add forward header")
-				} else if info != nil {
-					ghost.UpdateInfo(ctx, info)
-				}
-			}
-			mxid = ghost.Intent.GetMXID()
-			fwdFromText = cmp.Or(ghost.Name, fwd.FromName, "unknown user")
 		}
+		if ghost.Name == "" {
+			info, err := tc.GetUserInfo(ctx, ghost)
+			if err != nil {
+				zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to get user info to add forward header")
+			} else if info != nil {
+				ghost.UpdateInfo(ctx, info)
+			}
+		}
+		mxid := ghost.Intent.GetMXID()
+		if user := tc.main.Bridge.GetCachedUserLoginByID(ids.MakeUserLoginID(from.UserID)); user != nil {
+			mxid = user.UserMXID
+		}
+		fwdFromText = cmp.Or(ghost.Name, fwd.FromName, "unknown user")
 		fwdFromHTML = fmt.Sprintf(
 			`<a href="%s">%s</a>`,
 			mxid.URI().MatrixToURL(),
