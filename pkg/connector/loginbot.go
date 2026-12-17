@@ -19,8 +19,10 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/l10n"
@@ -101,10 +103,16 @@ type botAPIResponse struct {
 
 func logoutBotAPI(ctx context.Context, token string, client *http.Client) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.telegram.org/bot"+token+"/logOut", nil)
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		err = urlErr.Err
+	}
 	if err != nil {
 		return fmt.Errorf("failed to prepare request: %w", err)
 	}
 	resp, err := client.Do(req)
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		err = urlErr.Err
+	}
 	if err != nil {
 		return fmt.Errorf("failed to send request: %w", err)
 	}

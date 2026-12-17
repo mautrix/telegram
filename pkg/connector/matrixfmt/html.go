@@ -19,7 +19,6 @@ package matrixfmt
 import (
 	"context"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -320,12 +319,7 @@ func (parser *HTMLParser) getAttribute(node *html.Node, attribute string) string
 
 // Digits counts the number of digits (and the sign, if negative) in an integer.
 func Digits(num int) int {
-	if num == 0 {
-		return 1
-	} else if num < 0 {
-		return Digits(-num) + 1
-	}
-	return int(math.Floor(math.Log10(float64(num))) + 1)
+	return len(strconv.Itoa(num))
 }
 
 var listBullets = []string{"●", "○", "■", "‣"}
@@ -340,8 +334,8 @@ func (parser *HTMLParser) listToString(node *html.Node, ctx Context) *EntityStri
 	indentLength := 0
 	if ordered {
 		start := parser.getAttribute(node, "start")
-		if len(start) > 0 {
-			counter, _ = strconv.Atoi(start)
+		if parsed, err := strconv.ParseInt(start, 10, 32); err == nil {
+			counter = int(parsed)
 		}
 
 		longestIndex := (counter - 1) + len(taggedChildren)

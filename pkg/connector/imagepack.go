@@ -123,6 +123,8 @@ func (tc *TelegramClient) fnUploadEmojiPack(ce *commands.Event) {
 	ce.Reply("Successfully synchronized %s", link)
 }
 
+const maxStickerSourceSide = 4096
+
 func resizeEmoji(src image.Image, size int) *image.RGBA {
 	resized := image.NewRGBA(image.Rect(0, 0, size, size))
 	bounds := src.Bounds()
@@ -228,6 +230,8 @@ func (tc *TelegramClient) synchronizeEmoji(
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to decode image config for %s: %w", shortcode, err)
+	} else if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxStickerSourceSide || cfg.Height > maxStickerSourceSide {
+		return nil, nil, fmt.Errorf("image dimensions %dx%d of %s are out of range", cfg.Width, cfg.Height, shortcode)
 	}
 	img.Info.Width = cfg.Width
 	img.Info.Height = cfg.Height
@@ -676,6 +680,8 @@ type stickerPackCache struct {
 	meta tg.StickerSet
 }
 
+const maxStickerPackCacheEntries = 1000
+
 func (tc *TelegramClient) GetCachedStickerPack(ctx context.Context, shortName string, id *tg.InputStickerSetID, forceClearCache bool) (*stickerPackCache, error) {
 	tc.stickerPackCacheLock.Lock()
 	defer tc.stickerPackCacheLock.Unlock()
@@ -685,6 +691,10 @@ func (tc *TelegramClient) GetCachedStickerPack(ctx context.Context, shortName st
 		cache, ok = tc.stickerPacksByID[id.GetID()]
 	}
 	if !ok || forceClearCache {
+		if len(tc.stickerPacksByName)+len(tc.stickerPacksByID) >= maxStickerPackCacheEntries {
+			clear(tc.stickerPacksByName)
+			clear(tc.stickerPacksByID)
+		}
 		var inputSet tg.InputStickerSetClass = id
 		if id == nil {
 			inputSet = &tg.InputStickerSetShortName{ShortName: shortName}
@@ -737,7 +747,7 @@ func (tc *TelegramClient) findOriginalStickerDocument(ctx context.Context, meta 
 		return nil, nil
 	}
 	shortName := strings.TrimPrefix(meta.PackURL, StickerPackURLPrefix)
-	if shortName == "" {
+	if len(shortName) > 64 || !packShortcodeRegex.MatchString(shortName) {
 		return nil, nil
 	}
 	idNum, err := strconv.ParseInt(meta.ID, 10, 64)

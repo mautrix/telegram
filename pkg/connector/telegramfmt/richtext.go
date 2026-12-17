@@ -130,7 +130,7 @@ func (r *rtParser) parseItem(ctx context.Context, text tg.RichTextClass) {
 	case *tg.TextMath:
 		r.printf(`<span data-mx-maths="%[1]s"><code>%[1]s</code></span>`, html.EscapeString(v.Source))
 	case *tg.TextCustomEmoji:
-		r.buf.WriteString(emojiInfoToHTML(r.CustomEmojis[ids.MakeEmojiIDFromDocumentID(v.DocumentID)], v.Alt))
+		r.buf.WriteString(emojiInfoToHTML(r.CustomEmojis[ids.MakeEmojiIDFromDocumentID(v.DocumentID)], html.EscapeString(v.Alt)))
 	case *tg.TextSpoiler:
 		r.writeWrappedItem(ctx, "span", v.Text, html.Attribute{Key: "data-mx-spoiler"})
 	case *tg.TextHashtag:

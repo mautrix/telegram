@@ -200,10 +200,8 @@ func (b *MessageIDBuf) Consume(newID int64) bool {
 	b.mux.Lock()
 	defer b.mux.Unlock()
 
-	var (
-		minIDx int
-		minID  int64
-	)
+	minIDx := 0
+	minID := b.buf[0]
 	for i, id := range b.buf {
 		if id == newID {
 			// Equal to stored value.

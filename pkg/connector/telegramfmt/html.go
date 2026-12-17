@@ -27,9 +27,9 @@ import (
 
 func (m Mention) Format(message string) string {
 	if m.Username != "" {
-		return fmt.Sprintf(`<a href="%s">@%s</a>`, m.MXID.URI().MatrixToURL(), m.Username)
+		return fmt.Sprintf(`<a href="%s">@%s</a>`, m.MXID.URI().MatrixToURL(), html.EscapeString(m.Username))
 	}
-	return fmt.Sprintf(`<a href="%s">%s</a>`, m.MXID.URI().MatrixToURL(), m.Name)
+	return fmt.Sprintf(`<a href="%s">%s</a>`, m.MXID.URI().MatrixToURL(), html.EscapeString(m.Name))
 }
 
 func (s Style) Format(message string) string {
