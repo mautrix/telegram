@@ -33,19 +33,18 @@ func (s *internalState) applySeq(ctx context.Context, state int, updates []updat
 	return nil
 }
 
-func (s *internalState) applyCombined(ctx context.Context, comb *tg.UpdatesCombined) (ptsChanged bool, err error) {
+func (s *internalState) applyCombined(ctx context.Context, comb *tg.UpdatesCombined) (bool, error) {
 	ctx, span := s.tracer.Start(ctx, "internalState.applyCombined")
 	defer span.End()
 
-	var (
-		ents = entities{
-			Users: comb.Users,
-			Chats: comb.Chats,
-		}
-	)
+	var ents = entities{
+		Users: comb.Users,
+		Chats: comb.Chats,
+	}
 	sortUpdatesByPts(comb.Updates)
 
-	nonChannelUpdates := comb.Updates[:0]
+	others := comb.Updates[:0]
+	var ptsChanged bool
 	for _, u := range comb.Updates {
 		switch u := u.(type) {
 		case *tg.UpdatePtsChanged:
@@ -69,41 +68,39 @@ func (s *internalState) applyCombined(ctx context.Context, comb *tg.UpdatesCombi
 			continue
 		}
 
-		if pts, ptsCount, ok := tg.IsPtsUpdate(u); ok {
-			if err := s.handlePts(ctx, pts, ptsCount, u, ents); err != nil {
-				return false, err
-			}
-		}
-
 		if channelID, pts, ptsCount, ok, err := tg.IsChannelPtsUpdate(u); ok {
 			if err != nil {
-				s.log.Debug("Invalid channel update", zap.Error(err)) //, zap.Any("update", u))
+				s.log.Debug("Invalid channel update", zap.Error(err))
 				continue
 			}
-			if err := s.handleChannel(ctx, channelID, comb.Date, pts, ptsCount, channelUpdate{
+			if err = s.handleChannel(ctx, channelID, comb.Date, pts, ptsCount, channelUpdate{
 				update:   u,
 				entities: ents,
 				span:     trace.SpanContextFromContext(ctx),
 			}); err != nil {
 				return false, err
 			}
-		} else {
-			nonChannelUpdates = append(nonChannelUpdates, u)
-		}
-
-		if qts, ok := tg.IsQtsUpdate(u); ok {
-			if err := s.handleQts(ctx, qts, u, ents); err != nil {
+		} else if pts, ptsCount, ok = tg.IsPtsUpdate(u); ok {
+			if err = s.handlePts(ctx, pts, ptsCount, u, ents); err != nil {
 				return false, err
 			}
+		} else if qts, ok := tg.IsQtsUpdate(u); ok {
+			if err = s.handleQts(ctx, qts, u, ents); err != nil {
+				return false, err
+			}
+		} else {
+			others = append(others, u)
 		}
 	}
 
-	if err := s.handler.Handle(ctx, &tg.Updates{
-		Updates: nonChannelUpdates,
-		Users:   ents.Users,
-		Chats:   ents.Chats,
-	}); err != nil {
-		return false, err
+	if len(others) > 0 {
+		if err := s.handler.Handle(ctx, &tg.Updates{
+			Updates: others,
+			Users:   ents.Users,
+			Chats:   ents.Chats,
+		}); err != nil {
+			return false, err
+		}
 	}
 
 	setDate, setSeq := comb.Date > s.date, comb.Seq > 0
