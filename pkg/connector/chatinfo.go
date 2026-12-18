@@ -898,7 +898,11 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		}
 		members := bridgev2.ChatMemberMap{}
 		for memberID, member := range info.Members.MemberMap {
-			if memberID == ghostID || (member.PowerLevel != nil && *member.PowerLevel != 0) {
+			mxid := tc.main.Bridge.Matrix.FormatGhostMXID(memberID)
+			if member.IsFromMe {
+				mxid = tc.userLogin.UserMXID
+			}
+			if memberID == ghostID || (member.PowerLevel != nil && pl.GetUserLevel(mxid) != *member.PowerLevel) {
 				members.Set(member)
 			}
 		}
@@ -984,7 +988,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 				log.Err(err).Msg("Failed to get full channel info to check forbidden sender")
 				return false
 			}
-			info, _, err := tc.wrapFullChatInfo(ctx, sendErr.Portal, fullChat)
+			info, mfm, err := tc.wrapFullChatInfo(ctx, sendErr.Portal, fullChat)
 			if err != nil {
 				log.Err(err).Msg("Failed to wrap full channel info to check forbidden sender")
 				return false
@@ -1024,6 +1028,17 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 			}
 			powerLevels = info.Members.PowerLevels
 			if !ok {
+				if _, hasFallback := info.Members.MemberMap[ghostID]; !hasFallback {
+					var fillErr error
+					if topicID > 0 {
+						fillErr = tc.fillTopicMembers(ctx, chatID, mfm, info.Members)
+					} else {
+						fillErr = tc.fillChannelMembers(ctx, mfm, info.Members)
+					}
+					if fillErr != nil {
+						log.Debug().Err(fillErr).Msg("Failed to get channel members for fallback sender check")
+					}
+				}
 				if fallbackMember, hasFallback := info.Members.MemberMap[ghostID]; hasFallback && fallbackMember.PowerLevel != nil {
 					members.Set(fallbackMember)
 				}
