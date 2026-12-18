@@ -76,6 +76,7 @@ type PortalMetadata struct {
 	SponsoredMessageRandomID  []byte              `json:"sponsored_message_random_id,omitempty"`
 	LastMessageOnSponsorFetch networkid.MessageID `json:"last_message_on_sponsor_fetch,omitempty"`
 
+	boostsUnrestrictLock sync.RWMutex
 	sponsoredMessageLock sync.Mutex
 	sponsoredMessageSeen *exsync.Set[int64]
 }
@@ -86,7 +87,15 @@ func (pm *PortalMetadata) SetIsSuperGroup(isSupergroup bool) (changed bool) {
 	return changed
 }
 
+func (pm *PortalMetadata) GetBoostsUnrestrict() bool {
+	pm.boostsUnrestrictLock.RLock()
+	defer pm.boostsUnrestrictLock.RUnlock()
+	return pm.BoostsUnrestrict
+}
+
 func (pm *PortalMetadata) SetBoostsUnrestrict(boostsUnrestrict bool) (changed bool) {
+	pm.boostsUnrestrictLock.Lock()
+	defer pm.boostsUnrestrictLock.Unlock()
 	changed = pm.BoostsUnrestrict != boostsUnrestrict
 	pm.BoostsUnrestrict = boostsUnrestrict
 	return changed

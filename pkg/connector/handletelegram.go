@@ -175,6 +175,14 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 	if err != nil {
 		return err
 	}
+	var refreshedBoosts *bool
+	var boostsUnrestrictChanged bool
+	if channel != nil && channel.Megagroup && existingPortal != nil && existingPortal.Metadata.(*PortalMetadata).GetBoostsUnrestrict() {
+		if newBoosts, ok := tc.fetchBoostsUnrestrict(ctx, update.ChannelID); ok {
+			refreshedBoosts = &newBoosts
+			boostsUnrestrictChanged = !newBoosts
+		}
+	}
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
@@ -193,7 +201,14 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 			} else {
 				return nil, nil
 			}
-			chatInfo, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", tc.isBoostsUnrestrict(ctx, portal), chatInfoClass)
+			boostsUnrestrict := tc.isBoostsUnrestrict(ctx, portal)
+			if refreshedBoosts != nil {
+				boostsUnrestrict = *refreshedBoosts
+			}
+			chatInfo, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", boostsUnrestrict, chatInfoClass)
+			if err == nil && refreshedBoosts != nil {
+				chatInfo.ExtraUpdates = bridgev2.MergeExtraUpdaters(chatInfo.ExtraUpdates, boostsUnrestrictUpdater(*refreshedBoosts))
+			}
 			if err == nil && portal.MXID == "" {
 				err = tc.fillChannelMembers(ctx, mfm, chatInfo.Members)
 			}
@@ -233,6 +248,27 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 		})
 		if err = resultToError(res); err != nil {
 			return err
+		}
+		if boostsUnrestrictChanged {
+			res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &defaultBannedRightsEvent{
+				EventMeta: simplevent.EventMeta{
+					Type:         bridgev2.RemoteEventChatInfoChange,
+					PortalKey:    tc.makePortalKeyFromID(ids.PeerTypeChannel, update.ChannelID, topicID),
+					OnlyExisting: true,
+					LogContext: func(c zerolog.Context) zerolog.Context {
+						return c.Str("tg_event", "updateChannel").Int("topic_id", topicID)
+					},
+				},
+				tc:               tc,
+				channelID:        update.ChannelID,
+				entity:           channel,
+				rights:           channel.DefaultBannedRights,
+				isTopic:          true,
+				boostsUnrestrict: refreshedBoosts,
+			})
+			if err = resultToError(res); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1840,11 +1876,12 @@ func (tc *TelegramClient) preserveClosedTopicPowerLevels(plo *bridgev2.PowerLeve
 
 type defaultBannedRightsEvent struct {
 	simplevent.EventMeta
-	tc        *TelegramClient
-	channelID int64
-	entity    tg.ChatClass
-	rights    tg.ChatBannedRights
-	isTopic   bool
+	tc               *TelegramClient
+	channelID        int64
+	entity           tg.ChatClass
+	rights           tg.ChatBannedRights
+	isTopic          bool
+	boostsUnrestrict *bool
 }
 
 var _ bridgev2.RemoteChatInfoChange = (*defaultBannedRightsEvent)(nil)
@@ -1866,7 +1903,17 @@ func (evt *defaultBannedRightsEvent) GetChatInfoChange(ctx context.Context, port
 			}
 		}
 	}
-	powerLevels := evt.tc.getPowerLevelOverridesFromBannedRights(entity, evt.rights, evt.tc.isBoostsUnrestrict(ctx, portal))
+	var boostsUnrestrict bool
+	var extraUpdates bridgev2.ExtraUpdater[*bridgev2.Portal]
+	if evt.boostsUnrestrict != nil {
+		boostsUnrestrict = *evt.boostsUnrestrict
+		if !evt.isTopic {
+			extraUpdates = boostsUnrestrictUpdater(boostsUnrestrict)
+		}
+	} else {
+		boostsUnrestrict = evt.tc.isBoostsUnrestrict(ctx, portal)
+	}
+	powerLevels := evt.tc.getPowerLevelOverridesFromBannedRights(entity, evt.rights, boostsUnrestrict)
 	if evt.isTopic {
 		powerLevels = evt.tc.preserveClosedTopicPowerLevels(powerLevels)
 	}
@@ -1875,8 +1922,58 @@ func (evt *defaultBannedRightsEvent) GetChatInfoChange(ctx context.Context, port
 			Members: &bridgev2.ChatMemberList{
 				PowerLevels: powerLevels,
 			},
+			ExtraUpdates: extraUpdates,
 		},
 	}, nil
+}
+
+func (tc *TelegramClient) propagateBoostsUnrestrict(ctx context.Context, channelID int64, channel *tg.Channel, boostsUnrestrict bool, skipTopicID int) {
+	if skipTopicID != 0 {
+		tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &defaultBannedRightsEvent{
+			EventMeta: simplevent.EventMeta{
+				Type:         bridgev2.RemoteEventChatInfoChange,
+				PortalKey:    tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0),
+				OnlyExisting: true,
+				LogContext: func(c zerolog.Context) zerolog.Context {
+					return c.Str("tg_event", "boostsUnrestrictChange")
+				},
+			},
+			tc:               tc,
+			channelID:        channelID,
+			entity:           channel,
+			rights:           channel.DefaultBannedRights,
+			boostsUnrestrict: &boostsUnrestrict,
+		})
+	}
+	if !channel.Forum {
+		return
+	}
+	topics, err := tc.main.Store.Topic.GetAll(ctx, channelID)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to get forum topics to propagate boosts_unrestrict change")
+		return
+	}
+	for _, topicID := range topics {
+		if topicID == skipTopicID {
+			continue
+		}
+		tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &defaultBannedRightsEvent{
+			EventMeta: simplevent.EventMeta{
+				Type:         bridgev2.RemoteEventChatInfoChange,
+				PortalKey:    tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, topicID),
+				OnlyExisting: true,
+				LogContext: func(c zerolog.Context) zerolog.Context {
+					return c.Str("tg_event", "boostsUnrestrictChange").Int("topic_id", topicID)
+				},
+			},
+			tc:               tc,
+			channelID:        channelID,
+			entity:           channel,
+			rights:           channel.DefaultBannedRights,
+			isTopic:          true,
+			boostsUnrestrict: &boostsUnrestrict,
+		})
+	}
 }
 
 func (tc *TelegramClient) onChatDefaultBannedRights(ctx context.Context, entities tg.Entities, update *tg.UpdateChatDefaultBannedRights) error {
@@ -1899,25 +1996,37 @@ func (tc *TelegramClient) onChatDefaultBannedRights(ctx context.Context, entitie
 	default:
 		return nil
 	}
+	mainPortalKey := tc.makePortalKeyFromPeer(update.Peer, 0)
+	var refreshedBoosts *bool
+	if channelID != 0 {
+		if existingPortal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, mainPortalKey); err == nil && existingPortal != nil && existingPortal.Metadata.(*PortalMetadata).GetBoostsUnrestrict() {
+			if newBoosts, ok := tc.fetchBoostsUnrestrict(ctx, channelID); ok {
+				refreshedBoosts = &newBoosts
+			}
+		}
+	}
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &defaultBannedRightsEvent{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatInfoChange,
-			PortalKey:    tc.makePortalKeyFromPeer(update.Peer, 0),
+			PortalKey:    mainPortalKey,
 			OnlyExisting: true,
 			LogContext: func(c zerolog.Context) zerolog.Context {
 				return c.Str("tg_event", "updateChatDefaultBannedRights")
 			},
 		},
-		tc:        tc,
-		channelID: channelID,
-		entity:    entity,
-		rights:    update.DefaultBannedRights,
+		tc:               tc,
+		channelID:        channelID,
+		entity:           entity,
+		rights:           update.DefaultBannedRights,
+		boostsUnrestrict: refreshedBoosts,
 	})
 	if err := resultToError(res); err != nil || channelID == 0 {
 		return err
 	}
-	if channel, ok := entity.(*tg.Channel); !ok || !channel.Megagroup {
-		return nil
+	if entity != nil {
+		if channel, ok := entity.(*tg.Channel); !ok || !channel.Megagroup {
+			return nil
+		}
 	}
 	topics, err := tc.main.Store.Topic.GetAll(ctx, channelID)
 	if err != nil {
@@ -1933,11 +2042,12 @@ func (tc *TelegramClient) onChatDefaultBannedRights(ctx context.Context, entitie
 					return c.Str("tg_event", "updateChatDefaultBannedRights").Int("topic_id", topicID)
 				},
 			},
-			tc:        tc,
-			channelID: channelID,
-			entity:    entity,
-			rights:    update.DefaultBannedRights,
-			isTopic:   true,
+			tc:               tc,
+			channelID:        channelID,
+			entity:           entity,
+			rights:           update.DefaultBannedRights,
+			isTopic:          true,
+			boostsUnrestrict: refreshedBoosts,
 		})
 		if err = resultToError(res); err != nil {
 			return err

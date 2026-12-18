@@ -733,9 +733,14 @@ func (tc *TelegramClient) syncCommunityDialog(ctx context.Context, dialog *tg.Di
 
 func (tc *TelegramClient) getChatInfoAndSyncForumTopics(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
 	info, err := tc.GetChatInfo(ctx, portal)
-	if err == nil && portal.Metadata.(*PortalMetadata).IsForumGeneral && !tc.metadata.IsBot {
-		_, channelID, _, _ := ids.ParsePortalID(portal.ID)
-		tc.syncForumTopicsInBackground(ctx, channelID)
+	if err == nil && info != nil && !tc.metadata.IsBot {
+		info.ExtraUpdates = bridgev2.MergeExtraUpdaters(info.ExtraUpdates, func(ctx context.Context, portal *bridgev2.Portal) bool {
+			if portal.Metadata.(*PortalMetadata).IsForumGeneral {
+				_, channelID, _, _ := ids.ParsePortalID(portal.ID)
+				tc.syncForumTopicsInBackground(ctx, channelID)
+			}
+			return false
+		})
 	}
 	return info, err
 }
