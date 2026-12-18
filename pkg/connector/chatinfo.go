@@ -888,11 +888,13 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		members = bridgev2.ChatMemberMap{}
 	}
 	member, ok := members[ghostID]
+	var participant tg.ChannelParticipantClass
 	if !ok {
 		log.Debug().Msg("Forbidden sender not found in admin list, fetching single participant")
 		inputPeer, err := tc.getInputPeerUser(ctx, userID)
 		if err != nil {
 			log.Err(err).Msg("Failed to get input peer to check forbidden sender")
+			tc.logForbiddenSenderRestrictions(ctx, &log, sendErr.Portal, inputChannel, nil, "input peer unavailable")
 			return false
 		}
 		resp, err := APICallWithUpdates(ctx, tc, func() (*tg.ChannelsChannelParticipant, error) {
@@ -903,13 +905,16 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		})
 		if err != nil {
 			log.Err(err).Msg("Failed to get participant info for forbidden sender")
+			tc.logForbiddenSenderRestrictions(ctx, &log, sendErr.Portal, inputChannel, nil, "participant unavailable")
 			return false
 		}
-		for participant := range tc.filterChannelParticipants([]tg.ChannelParticipantClass{resp.Participant}, 1) {
-			member = participant
+		participant = resp.Participant
+		for filtered := range tc.filterChannelParticipants([]tg.ChannelParticipantClass{participant}, 1) {
+			member = filtered
 			ok = true
 		}
 		if !ok {
+			tc.logForbiddenSenderRestrictions(ctx, &log, sendErr.Portal, inputChannel, participant, "participant not a member")
 			return false
 		}
 		members.Set(member)
@@ -921,11 +926,13 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 	}
 	requiredLevel := max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted))
 	if member.PowerLevel == nil {
+		tc.logForbiddenSenderRestrictions(ctx, &log, sendErr.Portal, inputChannel, participant, "participant has no power level")
 		return false
 	}
 	var powerLevels *bridgev2.PowerLevelOverrides
 	if *member.PowerLevel < requiredLevel {
 		if topicID <= 0 {
+			tc.logForbiddenSenderRestrictions(ctx, &log, sendErr.Portal, inputChannel, participant, "participant level too low")
 			return false
 		}
 		info, err := tc.getChatInfo(ctx, sendErr.Portal)
@@ -950,6 +957,45 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 	}
 	tc.forbiddenSenderChecks.Delete(checkKey)
 	return true
+}
+
+func (tc *TelegramClient) logForbiddenSenderRestrictions(ctx context.Context, log *zerolog.Logger, portal *bridgev2.Portal, inputChannel *tg.InputChannel, participant tg.ChannelParticipantClass, reason string) {
+	evt := log.Warn().Str("unresolved_reason", reason)
+	if participant != nil {
+		evt.Type("participant_type", participant)
+	}
+	if pl, err := tc.main.Bridge.Matrix.GetPowerLevels(ctx, portal.MXID); err != nil {
+		evt.AnErr("power_levels_error", err)
+	} else {
+		evt.Int("room_events_default", pl.EventsDefault)
+	}
+	snapshotKey := "full-channel:" + string(portal.ID)
+	if prev, ok := tc.forbiddenSenderChecks.Get(snapshotKey); ok && time.Since(prev) < time.Hour {
+		evt.Bool("full_channel_skipped", true).Msg("Telegram accepted a message from a sender the room doesn't allow")
+		return
+	}
+	tc.forbiddenSenderChecks.Set(snapshotKey, time.Now())
+	fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	fullChat, err := APICallWithUpdates(fetchCtx, tc, func() (*tg.MessagesChatFull, error) {
+		return tc.client.API().ChannelsGetFullChannel(fetchCtx, inputChannel)
+	})
+	if err != nil {
+		evt.AnErr("full_channel_error", err)
+	} else {
+		if full, ok := fullChat.FullChat.(*tg.ChannelFull); ok {
+			evt.Int("boosts_unrestrict", full.BoostsUnrestrict).Bool("participants_hidden", full.ParticipantsHidden)
+		}
+		for _, chat := range fullChat.GetChats() {
+			if channel, ok := chat.(*tg.Channel); ok && channel.ID == inputChannel.ChannelID {
+				evt.Bool("default_send_banned", channel.DefaultBannedRights.SendMessages).
+					Bool("default_send_plain_banned", channel.DefaultBannedRights.SendPlain).
+					Bool("gigagroup", channel.Gigagroup)
+				break
+			}
+		}
+	}
+	evt.Msg("Telegram accepted a message from a sender the room doesn't allow")
 }
 
 func (tc *TelegramClient) getPowerLevelOverridesFromBannedRights(entity tg.ChatClass, dbr tg.ChatBannedRights) *bridgev2.PowerLevelOverrides {
