@@ -476,6 +476,10 @@ func (tc *TelegramClient) fillUserLocalMeta(ctx context.Context, info *bridgev2.
 	}
 	if dialog.GetPinned() {
 		info.UserLocal.Tag = ptr.Ptr(event.RoomTagFavourite)
+	} else if fd, ok := dialog.(interface{ GetFolderID() (int, bool) }); ok {
+		if folderID, _ := fd.GetFolderID(); folderID == archiveFolderID {
+			info.UserLocal.Tag = ptr.Ptr(event.RoomTagLowPriority)
+		}
 	}
 }
 
