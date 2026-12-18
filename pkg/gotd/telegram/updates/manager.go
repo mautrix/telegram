@@ -206,9 +206,10 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 					serialCheckLock.Lock()
 					locked = true
 				}
+				const maxFloodWait = 10 * time.Second
 				var isMember bool
 				var err error
-				for {
+				for attempt := 0; attempt < 2; attempt++ {
 					if checkCtx.Err() != nil {
 						return nil
 					}
@@ -233,11 +234,14 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 						serialCheckLock.Lock()
 						locked = true
 					}
-					if until.After(floodWaitUntil) {
-						floodWaitUntil = until
-					}
 					if floodWaited.CompareAndSwap(false, true) {
 						lg.Warn("Flood wait checking channel membership, reducing concurrency to 1", zap.Duration("wait", wait))
+					}
+					if wait > maxFloodWait {
+						break
+					}
+					if until.After(floodWaitUntil) {
+						floodWaitUntil = until
 					}
 				}
 				if locked {
