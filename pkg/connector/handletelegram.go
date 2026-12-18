@@ -1116,6 +1116,8 @@ func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.Up
 		return tc.onNotifySettings(ctx, e, update)
 	case *tg.UpdatePinnedDialogs:
 		return tc.onPinnedDialogs(ctx, e, update)
+	case *tg.UpdateDialogUnreadMark:
+		return tc.onDialogUnreadMark(update)
 	case *tg.UpdateChatDefaultBannedRights:
 		return tc.onChatDefaultBannedRights(ctx, e, update)
 	case *tg.UpdatePeerBlocked:
@@ -1817,6 +1819,27 @@ func (tc *TelegramClient) onPinnedDialogs(ctx context.Context, e tg.Entities, ms
 	}
 
 	return tc.userLogin.Save(ctx)
+}
+
+func (tc *TelegramClient) onDialogUnreadMark(update *tg.UpdateDialogUnreadMark) error {
+	dialogPeer, ok := update.Peer.(*tg.DialogPeer)
+	if !ok {
+		return nil
+	}
+	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.MarkUnread{
+		EventMeta: simplevent.EventMeta{
+			Type:      bridgev2.RemoteEventMarkUnread,
+			PortalKey: tc.makePortalKeyFromPeer(dialogPeer.Peer, 0),
+			Sender:    bridgev2.EventSender{IsFromMe: true},
+			LogContext: func(c zerolog.Context) zerolog.Context {
+				return c.
+					Str("tg_event", "updateDialogUnreadMark").
+					Bool("unread", update.Unread)
+			},
+		},
+		Unread: update.Unread,
+	})
+	return resultToError(res)
 }
 
 func (tc *TelegramClient) onChatDefaultBannedRights(ctx context.Context, entities tg.Entities, update *tg.UpdateChatDefaultBannedRights) error {
