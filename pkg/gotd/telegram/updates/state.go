@@ -608,6 +608,13 @@ func (s *internalState) waitToRetryDifference(ctx context.Context, dur time.Dura
 }
 
 func (s *internalState) getDifference(ctx context.Context) error {
+	return s.getDifferenceChain(ctx, false)
+}
+
+// getDifferenceChain fetches and applies the difference, continuing with further requests for slices and
+// too long differences. refetched is set once the chain has made a follow-up request because a difference
+// contained updatePtsChanged, so that a server repeating updatePtsChanged can't cause a loop.
+func (s *internalState) getDifferenceChain(ctx context.Context, refetched bool) error {
 	ctx, span := s.tracer.Start(ctx, "getDifference")
 	defer span.End()
 
@@ -618,17 +625,6 @@ func (s *internalState) getDifference(ctx context.Context) error {
 
 	s.log.Debug("Getting difference")
 
-	setState := func(state tg.UpdatesState, reason string) {
-		if err := s.storage.SetState(ctx, s.selfID, State{}.fromRemote(&state)); err != nil {
-			s.log.Warn("SetState error", zap.Error(err))
-		}
-
-		s.pts.SetState(state.Pts, reason)
-		s.qts.SetState(state.Qts, reason)
-		s.seq.SetState(state.Seq, reason)
-		s.date = state.Date
-	}
-
 	diff, err := s.getDifferenceWithRetry(ctx, s.date)
 	if err != nil {
 		return errors.Wrap(err, "get difference")
@@ -638,32 +634,24 @@ func (s *internalState) getDifference(ctx context.Context) error {
 
 	switch diff := diff.(type) {
 	case *tg.UpdatesDifference:
-		s.handleEntities(ctx, diff.Users, diff.Chats)
-		if len(diff.OtherUpdates) > 0 {
-			if err := s.handleSeq(ctx, &tg.UpdatesCombined{
-				Updates: diff.OtherUpdates,
-				Users:   diff.Users,
-				Chats:   diff.Chats,
-			}); err != nil {
-				return errors.Wrap(err, "handle diff.OtherUpdates")
-			}
+		ptsChanged, err := s.applyDifference(ctx, differenceContents{
+			NewMessages:          diff.NewMessages,
+			NewEncryptedMessages: diff.NewEncryptedMessages,
+			OtherUpdates:         diff.OtherUpdates,
+			Users:                diff.Users,
+			Chats:                diff.Chats,
+			State:                diff.State,
+		}, "updates.Difference")
+		if err != nil {
+			return err
+		} else if !ptsChanged {
+			return nil
+		} else if refetched {
+			s.log.Warn("Ignoring repeated updatePtsChanged in difference", zap.Int("pts", s.pts.State()))
+			return nil
 		}
-
-		if len(diff.NewMessages) > 0 || len(diff.NewEncryptedMessages) > 0 {
-			if err := s.handler.Handle(ctx, &tg.Updates{
-				Updates: append(
-					msgsToUpdates(diff.NewMessages, false),
-					encryptedMsgsToUpdates(diff.NewEncryptedMessages)...,
-				),
-				Users: diff.Users,
-				Chats: diff.Chats,
-			}); err != nil {
-				return err
-			}
-		}
-
-		setState(diff.State, "updates.Difference")
-		return nil
+		s.log.Warn("Got updatePtsChanged in difference, refetching", zap.Int("pts", s.pts.State()))
+		return s.getDifferenceChain(ctx, true)
 
 	// No events.
 	case *tg.UpdatesDifferenceEmpty:
@@ -677,33 +665,18 @@ func (s *internalState) getDifference(ctx context.Context) error {
 
 	// Incomplete list of occurred events.
 	case *tg.UpdatesDifferenceSlice:
-		s.handleEntities(ctx, diff.Users, diff.Chats)
-		if len(diff.OtherUpdates) > 0 {
-			if err := s.handleSeq(ctx, &tg.UpdatesCombined{
-				Updates: diff.OtherUpdates,
-				Users:   diff.Users,
-				Chats:   diff.Chats,
-				Date:    diff.IntermediateState.Date,
-			}); err != nil {
-				return err
-			}
+		ptsChanged, err := s.applyDifference(ctx, differenceContents{
+			NewMessages:          diff.NewMessages,
+			NewEncryptedMessages: diff.NewEncryptedMessages,
+			OtherUpdates:         diff.OtherUpdates,
+			Users:                diff.Users,
+			Chats:                diff.Chats,
+			State:                diff.IntermediateState,
+		}, "updates.differenceSlice")
+		if err != nil {
+			return err
 		}
-
-		if len(diff.NewMessages) > 0 || len(diff.NewEncryptedMessages) > 0 {
-			if err := s.handler.Handle(ctx, &tg.Updates{
-				Updates: append(
-					msgsToUpdates(diff.NewMessages, false),
-					encryptedMsgsToUpdates(diff.NewEncryptedMessages)...,
-				),
-				Users: diff.Users,
-				Chats: diff.Chats,
-			}); err != nil {
-				return err
-			}
-		}
-
-		setState(diff.IntermediateState, "updates.differenceSlice")
-		return s.getDifference(ctx)
+		return s.getDifferenceChain(ctx, refetched || ptsChanged)
 
 	// The difference is too long, and the specified internalState must be used to refetch updates.
 	case *tg.UpdatesDifferenceTooLong:
@@ -714,7 +687,7 @@ func (s *internalState) getDifference(ctx context.Context) error {
 			s.log.Error("SetPts error", zap.Error(err))
 		}
 		s.pts.SetState(diff.Pts, "updates.differenceTooLong")
-		return s.getDifference(ctx)
+		return s.getDifferenceChain(ctx, refetched)
 
 	default:
 		return errors.Errorf("unexpected diff type: %T", diff)
