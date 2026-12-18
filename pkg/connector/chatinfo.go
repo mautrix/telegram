@@ -130,7 +130,7 @@ type memberFetchMeta struct {
 	IsForum            bool
 }
 
-func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.ChatClass) (*bridgev2.ChatInfo, *memberFetchMeta, error) {
+func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, portalExists, boostsUnrestrict bool, rawChat tg.ChatClass) (*bridgev2.ChatInfo, *memberFetchMeta, error) {
 	info := bridgev2.ChatInfo{
 		Type:        ptr.Ptr(database.RoomTypeDefault),
 		CanBackfill: !tc.metadata.IsBot,
@@ -149,7 +149,7 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.C
 		info.Name = &chat.Title
 		info.Members.TotalMemberCount = chat.ParticipantsCount
 		info.Avatar, avatarErr = tc.convertChatPhoto(chat.AsInputPeer(), chat.Photo)
-		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights)
+		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights, false)
 		left = chat.Left
 		if chat.Creator {
 			ownPL = creatorPowerLevel
@@ -166,7 +166,7 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.C
 		isMegagroup = chat.Megagroup
 		editTimeLimit = hasEditTimeLimit(chat)
 		info.Avatar, avatarErr = tc.convertChatPhoto(chat.AsInputPeer(), chat.Photo)
-		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights)
+		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights, boostsUnrestrict)
 		if chat.Creator {
 			ownPL = creatorPowerLevel
 		} else if rights, isAdmin := chat.GetAdminRights(); isAdmin {
@@ -201,7 +201,7 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.C
 				EventSender: bridgev2.EventSender{Sender: ids.MakeChannelUserID(chat.GetID())},
 				PowerLevel:  superadminPowerLevel,
 			})
-		} else if chat.Megagroup && !tc.main.Config.ShouldBridge(chat.ParticipantsCount) {
+		} else if chat.Megagroup && !portalExists && !tc.main.Config.ShouldBridge(chat.ParticipantsCount) {
 			// TODO change this to a better error whenever that is implemented in mautrix-go
 			return nil, nil, fmt.Errorf("too many participants (%d) in chat %d", chat.ParticipantsCount, chat.GetID())
 		}
@@ -219,7 +219,7 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.C
 			ChannelID:  chat.ID,
 			AccessHash: chat.AccessHash,
 		}, chat.Photo)
-		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights)
+		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights, false)
 		if chat.Creator {
 			ownPL = creatorPowerLevel
 		} else if rights, isAdmin := chat.GetAdminRights(); isAdmin {
@@ -273,6 +273,8 @@ func (tc *TelegramClient) overrideChatInfoWithTopic(info *bridgev2.ChatInfo, cha
 	info.Name = ptr.Ptr(topic.Title + " - " + *info.Name)
 	if topic.Closed {
 		info.Members.PowerLevels.EventsDefault = manageTopicsPowerLevel
+		info.Members.PowerLevels.SetEvent(event.EventSticker, *manageTopicsPowerLevel)
+		info.Members.PowerLevels.SetEvent(event.EventUnstablePollStart, *manageTopicsPowerLevel)
 		anonymousAdminMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(channelID))
 		info.Members.PowerLevels.SetExtraUser(anonymousAdminMXID, *manageTopicsPowerLevel)
 	}
@@ -490,7 +492,7 @@ var (
 	_ realFullChat = (*tg.ChannelFull)(nil)
 )
 
-func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portalID networkid.PortalID, fullChat *tg.MessagesChatFull) (*bridgev2.ChatInfo, *memberFetchMeta, error) {
+func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portal *bridgev2.Portal, fullChat *tg.MessagesChatFull) (*bridgev2.ChatInfo, *memberFetchMeta, error) {
 	var chat tg.ChatClass
 	for _, c := range fullChat.GetChats() {
 		if c.GetID() == fullChat.FullChat.GetID() {
@@ -502,7 +504,9 @@ func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portalID network
 		return nil, nil, fmt.Errorf("chat ID %d not found in full chat", fullChat.FullChat.GetID())
 	}
 
-	info, mfm, err := tc.wrapChatInfo(portalID, chat)
+	channelFull, isChannelFull := fullChat.FullChat.(*tg.ChannelFull)
+	boostsUnrestrict := isChannelFull && channelFull.BoostsUnrestrict > 0
+	info, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", boostsUnrestrict, chat)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -550,6 +554,9 @@ func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portalID network
 		reactionUpdater(newAllowedReactions),
 		markFullSynced,
 	)
+	if isChannelFull {
+		info.ExtraUpdates = bridgev2.MergeExtraUpdaters(info.ExtraUpdates, boostsUnrestrictUpdater(boostsUnrestrict))
+	}
 
 	switch typedFullChat := fullChat.FullChat.(type) {
 	case *tg.ChatFull:
@@ -564,18 +571,17 @@ func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portalID network
 			case *tg.ChatParticipantAdmin:
 				powerLevel = modPowerLevel
 			default:
-				powerLevel = ptr.Ptr(0)
+				if i >= memberSyncLimit {
+					info.Members.IsFull = false
+					continue
+				}
+				powerLevel = anyonePowerLevel
 			}
 
 			info.Members.MemberMap.Set(bridgev2.ChatMember{
 				EventSender: tc.senderForUserID(user.GetUserID()),
 				PowerLevel:  powerLevel,
 			})
-
-			if i >= memberSyncLimit {
-				info.Members.IsFull = false
-				break
-			}
 		}
 	case *tg.ChannelFull:
 		mfm.ParticipantsHidden = !typedFullChat.CanViewParticipants || typedFullChat.ParticipantsHidden
@@ -604,6 +610,12 @@ func reactionUpdater(newAllowedReactions []string) bridgev2.ExtraUpdater[*bridge
 			return true
 		}
 		return false
+	}
+}
+
+func boostsUnrestrictUpdater(boostsUnrestrict bool) bridgev2.ExtraUpdater[*bridgev2.Portal] {
+	return func(ctx context.Context, portal *bridgev2.Portal) bool {
+		return portal.Metadata.(*PortalMetadata).SetBoostsUnrestrict(boostsUnrestrict)
 	}
 }
 
@@ -655,7 +667,7 @@ func (tc *TelegramClient) filterChannelParticipants(participants []tg.ChannelPar
 				} else if participant.Left {
 					member.Membership = event.MembershipLeave
 				}
-				if participant.BannedRights.SendMessages {
+				if isSendingDisabled(participant.BannedRights) {
 					member.PowerLevel = mutedPowerLevel
 				} else {
 					member.PowerLevel = anyonePowerLevel
@@ -723,7 +735,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 		if err != nil {
 			return nil, err
 		}
-		info, _, err := tc.wrapFullChatInfo(ctx, portal.ID, fullChat)
+		info, _, err := tc.wrapFullChatInfo(ctx, portal, fullChat)
 		return info, err
 	case ids.PeerTypeChannel:
 		accessHash, err := tc.ScopedStore.GetAccessHash(ctx, ids.PeerTypeChannel, id)
@@ -744,7 +756,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 			if err != nil {
 				return nil, err
 			}
-			info, mfm, err := tc.wrapChatInfo(portal.ID, channel)
+			info, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", tc.isBoostsUnrestrict(ctx, portal), channel)
 			if err != nil {
 				return nil, err
 			}
@@ -764,7 +776,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 		if err != nil {
 			return nil, err
 		}
-		info, mfm, err := tc.wrapFullChatInfo(ctx, portal.ID, fullChat)
+		info, mfm, err := tc.wrapFullChatInfo(ctx, portal, fullChat)
 		if err != nil {
 			return nil, err
 		}
@@ -825,38 +837,86 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 	if !errors.Is(sendErr.Err, mautrix.MForbidden) {
 		return false
 	}
-	peerType, channelID, topicID, err := ids.ParsePortalID(sendErr.Portal.ID)
-	if err != nil || peerType != ids.PeerTypeChannel {
+	peerType, chatID, topicID, err := ids.ParsePortalID(sendErr.Portal.ID)
+	if err != nil || (peerType != ids.PeerTypeChannel && peerType != ids.PeerTypeChat) {
 		return false
 	}
 	ghostID, ok := tc.main.Bridge.Matrix.ParseGhostMXID(sendErr.Intent.GetMXID())
 	if !ok {
-		return false
+		if sendErr.Intent.GetMXID() != tc.userLogin.UserMXID {
+			return false
+		}
+		ghostID = tc.userID
 	}
 	senderType, userID, err := ids.ParseUserID(ghostID)
-	if err != nil || ((senderType != ids.PeerTypeChannel || userID != channelID) && !sendErr.Portal.Metadata.(*PortalMetadata).IsSuperGroup) {
+	if err != nil {
+		return false
+	}
+	if peerType == ids.PeerTypeChat && senderType != ids.PeerTypeUser {
+		return false
+	}
+	if peerType == ids.PeerTypeChannel && (senderType != ids.PeerTypeChannel || userID != chatID) && !sendErr.Portal.Metadata.(*PortalMetadata).IsSuperGroup {
 		return false
 	}
 	checkKey := fmt.Sprintf("%s/%s", sendErr.Portal.ID, ghostID)
-	if prev, ok := tc.forbiddenSenderChecks.Get(checkKey); ok && time.Since(prev) < time.Hour {
+	if until, ok := tc.forbiddenSenderChecks.Get(checkKey); ok && time.Now().Before(until) {
 		return false
 	}
-	tc.forbiddenSenderChecks.Set(checkKey, time.Now())
+	tc.forbiddenSenderChecks.Set(checkKey, time.Now().Add(time.Hour))
 	log := zerolog.Ctx(ctx).With().Str("forbidden_sender_id", string(ghostID)).Logger()
 	if err = tc.clientInitialized.Wait(ctx); err != nil {
 		log.Err(err).Msg("Failed to wait for client to check forbidden sender")
 		return false
 	}
-	if senderType == ids.PeerTypeChannel {
-		pl, err := tc.main.Bridge.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
+	pl, err := tc.main.Bridge.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
+	if err != nil {
+		log.Err(err).Msg("Failed to get power levels to check forbidden sender")
+		return false
+	}
+	requiredLevel := max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted))
+	currentUserLevel := pl.GetUserLevel(sendErr.Intent.GetMXID())
+	if currentUserLevel >= requiredLevel {
+		return false
+	}
+	portalCheckKey := string(sendErr.Portal.ID)
+	var checkedPortal bool
+	var propagateChannel *tg.Channel
+	var propagateBoosts bool
+	var updatedInfo *bridgev2.ChatInfo
+	switch {
+	case peerType == ids.PeerTypeChat:
+		if until, ok := tc.forbiddenSenderChecks.Get(portalCheckKey); ok && time.Now().Before(until) {
+			tc.forbiddenSenderChecks.Set(checkKey, until)
+			return false
+		}
+		tc.forbiddenSenderChecks.Set(portalCheckKey, time.Now().Add(10*time.Minute))
+		checkedPortal = true
+		info, err := tc.getChatInfo(ctx, sendErr.Portal)
 		if err != nil {
-			log.Err(err).Msg("Failed to get power levels to check forbidden sender")
+			log.Err(err).Msg("Failed to get chat info to check forbidden sender")
 			return false
 		}
-		requiredLevel := max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted))
-		if pl.GetUserLevel(sendErr.Intent.GetMXID()) >= requiredLevel {
-			return false
+		members := bridgev2.ChatMemberMap{}
+		for memberID, member := range info.Members.MemberMap {
+			mxid := tc.main.Bridge.Matrix.FormatGhostMXID(memberID)
+			if member.IsFromMe {
+				mxid = tc.userLogin.UserMXID
+			}
+			if memberID == ghostID || (member.PowerLevel != nil && pl.GetUserLevel(mxid) != *member.PowerLevel) {
+				members.Set(member)
+			}
 		}
+		log.Debug().
+			Int("member_count", len(members)).
+			Msg("Updating power levels after homeserver rejected group message")
+		updatedInfo = &bridgev2.ChatInfo{
+			Members: &bridgev2.ChatMemberList{
+				MemberMap:                  members,
+				PowerLevels:                info.Members.PowerLevels,
+				ExcludeChangesFromTimeline: true,
+			},
+		}
+	case senderType == ids.PeerTypeChannel:
 		info, err := tc.getChatInfo(ctx, sendErr.Portal)
 		if err != nil {
 			log.Err(err).Msg("Failed to get chat info to check forbidden sender")
@@ -865,94 +925,204 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		powerLevels := info.Members.PowerLevels
 		powerLevels.SetExtraUser(sendErr.Intent.GetMXID(), max(requiredLevel, powerLevels.ExtraUsers[sendErr.Intent.GetMXID()]))
 		log.Debug().Int("required_level", requiredLevel).Msg("Updating power levels after homeserver rejected channel message")
-		sendErr.Portal.UpdateInfo(ctx, &bridgev2.ChatInfo{
+		updatedInfo = &bridgev2.ChatInfo{
 			Members: &bridgev2.ChatMemberList{PowerLevels: powerLevels},
-		}, tc.userLogin, nil, time.Time{})
-		pl, err = tc.main.Bridge.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
-		if err != nil || pl.GetUserLevel(sendErr.Intent.GetMXID()) < max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted)) {
-			return false
 		}
-		tc.forbiddenSenderChecks.Delete(checkKey)
-		return true
-	}
-	accessHash, err := tc.ScopedStore.GetAccessHash(ctx, ids.PeerTypeChannel, channelID)
-	if err != nil {
-		log.Err(err).Msg("Failed to get channel access hash to check forbidden sender")
-		return false
-	}
-	inputChannel := &tg.InputChannel{ChannelID: channelID, AccessHash: accessHash}
-	members := bridgev2.ChatMemberMap{}
-	err = tc.fillChannelAdmins(ctx, inputChannel, members)
-	if err != nil {
-		log.Err(err).Msg("Failed to get admins to check forbidden sender")
-		members = bridgev2.ChatMemberMap{}
-	}
-	member, ok := members[ghostID]
-	if !ok {
-		log.Debug().Msg("Forbidden sender not found in admin list, fetching single participant")
-		inputPeer, err := tc.getInputPeerUser(ctx, userID)
+	default:
+		accessHash, err := tc.ScopedStore.GetAccessHash(ctx, ids.PeerTypeChannel, chatID)
 		if err != nil {
-			log.Err(err).Msg("Failed to get input peer to check forbidden sender")
+			log.Err(err).Msg("Failed to get channel access hash to check forbidden sender")
 			return false
 		}
-		resp, err := APICallWithUpdates(ctx, tc, func() (*tg.ChannelsChannelParticipant, error) {
-			return tc.client.API().ChannelsGetParticipant(ctx, &tg.ChannelsGetParticipantRequest{
-				Channel:     inputChannel,
-				Participant: inputPeer,
-			})
-		})
-		if err != nil {
-			log.Err(err).Msg("Failed to get participant info for forbidden sender")
-			return false
+		inputChannel := &tg.InputChannel{ChannelID: chatID, AccessHash: accessHash}
+		members := bridgev2.ChatMemberMap{}
+		if err := tc.fillChannelAdmins(ctx, inputChannel, members); err != nil {
+			log.Err(err).Msg("Failed to get admins to check forbidden sender")
+			members = bridgev2.ChatMemberMap{}
 		}
-		for participant := range tc.filterChannelParticipants([]tg.ChannelParticipantClass{resp.Participant}, 1) {
-			member = participant
-			ok = true
-		}
+		member, ok := members[ghostID]
 		if !ok {
-			return false
+			log.Debug().Msg("Forbidden sender not found in admin list, fetching single participant")
+			var inputPeer tg.InputPeerClass
+			if userID == tc.telegramUserID {
+				inputPeer = &tg.InputPeerSelf{}
+			} else {
+				inputPeer, err = tc.getInputPeerUser(ctx, userID)
+			}
+			if err != nil {
+				log.Debug().Err(err).Msg("Failed to get input peer to check forbidden sender")
+			} else if resp, err := APICallWithUpdates(ctx, tc, func() (*tg.ChannelsChannelParticipant, error) {
+				return tc.client.API().ChannelsGetParticipant(ctx, &tg.ChannelsGetParticipantRequest{
+					Channel:     inputChannel,
+					Participant: inputPeer,
+				})
+			}); err != nil {
+				log.Debug().Err(err).Msg("Failed to get participant info for forbidden sender")
+			} else {
+				for participant := range tc.filterChannelParticipants([]tg.ChannelParticipantClass{resp.Participant}, 1) {
+					member = participant
+					ok = true
+				}
+				if ok && member.PowerLevel != nil {
+					members.Set(member)
+				}
+			}
 		}
-		members.Set(member)
-	}
-	pl, err := tc.main.Bridge.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
-	if err != nil {
-		log.Err(err).Msg("Failed to get power levels to check forbidden sender")
-		return false
-	}
-	requiredLevel := max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted))
-	if member.PowerLevel == nil {
-		return false
-	}
-	var powerLevels *bridgev2.PowerLevelOverrides
-	if *member.PowerLevel < requiredLevel {
-		if topicID <= 0 {
-			return false
+		var powerLevels *bridgev2.PowerLevelOverrides
+		var extraUpdates bridgev2.ExtraUpdater[*bridgev2.Portal]
+		if !ok || member.PowerLevel == nil || *member.PowerLevel < requiredLevel {
+			if (ok && member.PowerLevel != nil && *member.PowerLevel < 0) || ((!ok || member.PowerLevel == nil) && currentUserLevel < 0) {
+				return false
+			}
+			if until, ok := tc.forbiddenSenderChecks.Get(portalCheckKey); ok && time.Now().Before(until) {
+				tc.forbiddenSenderChecks.Set(checkKey, until)
+				return false
+			}
+			tc.forbiddenSenderChecks.Set(portalCheckKey, time.Now().Add(10*time.Minute))
+			checkedPortal = true
+			prevBoosts := tc.isBoostsUnrestrict(ctx, sendErr.Portal)
+			fullChat, err := APICallWithUpdates(ctx, tc, func() (*tg.MessagesChatFull, error) {
+				return tc.client.API().ChannelsGetFullChannel(ctx, inputChannel)
+			})
+			if err != nil {
+				log.Err(err).Msg("Failed to get full channel info to check forbidden sender")
+				return false
+			}
+			info, mfm, err := tc.wrapFullChatInfo(ctx, sendErr.Portal, fullChat)
+			if err != nil {
+				log.Err(err).Msg("Failed to wrap full channel info to check forbidden sender")
+				return false
+			}
+			if topicID > 0 {
+				resp, err := APICallWithUpdates(ctx, tc, func() (*tg.MessagesForumTopics, error) {
+					return tc.client.API().MessagesGetForumTopicsByID(ctx, &tg.MessagesGetForumTopicsByIDRequest{
+						Peer:   &tg.InputPeerChannel{ChannelID: chatID, AccessHash: accessHash},
+						Topics: []int{topicID},
+					})
+				})
+				if err != nil {
+					log.Err(err).Msg("Failed to get topic info to check forbidden sender")
+					return false
+				}
+				_, topic, err := getTopicInfoFromResponse(resp, chatID, topicID)
+				if err != nil {
+					log.Err(err).Msg("Failed to parse topic info to check forbidden sender")
+					return false
+				}
+				tc.overrideChatInfoWithTopic(info, chatID, topic)
+			}
+			if channelFull, ok := fullChat.FullChat.(*tg.ChannelFull); ok {
+				newBoosts := channelFull.BoostsUnrestrict > 0
+				if topicID == 0 {
+					extraUpdates = boostsUnrestrictUpdater(newBoosts)
+				}
+				if newBoosts != prevBoosts {
+					for _, c := range fullChat.GetChats() {
+						if ch, ok := c.(*tg.Channel); ok && ch.ID == chatID {
+							propagateChannel = ch
+							propagateBoosts = newBoosts
+							break
+						}
+					}
+				}
+			}
+			powerLevels = info.Members.PowerLevels
+			if !ok {
+				if _, hasFallback := info.Members.MemberMap[ghostID]; !hasFallback {
+					var fillErr error
+					if topicID > 0 {
+						fillErr = tc.fillTopicMembers(ctx, chatID, mfm, info.Members)
+					} else {
+						fillErr = tc.fillChannelMembers(ctx, mfm, info.Members)
+					}
+					if fillErr != nil {
+						log.Debug().Err(fillErr).Msg("Failed to get channel members for fallback sender check")
+					}
+				}
+				if fallbackMember, hasFallback := info.Members.MemberMap[ghostID]; hasFallback && fallbackMember.PowerLevel != nil {
+					members.Set(fallbackMember)
+				}
+			}
 		}
-		info, err := tc.getChatInfo(ctx, sendErr.Portal)
-		if err != nil {
-			log.Err(err).Msg("Failed to get chat info to check forbidden sender")
-			return false
+		log.Debug().
+			Int("member_count", len(members)).
+			Bool("refreshing_room_power_levels", powerLevels != nil).
+			Msg("Updating power levels after homeserver rejected message")
+		updatedInfo = &bridgev2.ChatInfo{
+			Members: &bridgev2.ChatMemberList{
+				MemberMap:                  members,
+				PowerLevels:                powerLevels,
+				ExcludeChangesFromTimeline: true,
+			},
+			ExtraUpdates: extraUpdates,
 		}
-		powerLevels = info.Members.PowerLevels
-	} else if *member.PowerLevel <= pl.GetUserLevel(sendErr.Intent.GetMXID()) {
-		return false
 	}
-	log.Debug().
-		Int("power_level", *member.PowerLevel).
-		Int("member_count", len(members)).
-		Msg("Updating power levels after homeserver rejected message")
-	sendErr.Portal.UpdateInfo(ctx, &bridgev2.ChatInfo{
-		Members: &bridgev2.ChatMemberList{MemberMap: members, PowerLevels: powerLevels},
-	}, tc.userLogin, nil, time.Time{})
+	sendErr.Portal.UpdateInfo(ctx, updatedInfo, tc.userLogin, nil, time.Time{})
+	if propagateChannel != nil {
+		bgCtx := log.With().Int64("channel_id", chatID).Logger().WithContext(tc.clientCtx)
+		go tc.propagateBoostsUnrestrict(bgCtx, chatID, propagateChannel, propagateBoosts, topicID)
+	}
 	pl, err = tc.main.Bridge.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
 	if err != nil || pl.GetUserLevel(sendErr.Intent.GetMXID()) < max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted)) {
 		return false
 	}
 	tc.forbiddenSenderChecks.Delete(checkKey)
+	if checkedPortal {
+		tc.forbiddenSenderChecks.Delete(portalCheckKey)
+	}
 	return true
 }
 
-func (tc *TelegramClient) getPowerLevelOverridesFromBannedRights(entity tg.ChatClass, dbr tg.ChatBannedRights) *bridgev2.PowerLevelOverrides {
+func isSendingDisabled(rights tg.ChatBannedRights) bool {
+	return rights.SendPlain &&
+		rights.SendPhotos &&
+		rights.SendVideos &&
+		rights.SendRoundvideos &&
+		rights.SendAudios &&
+		rights.SendVoices &&
+		rights.SendDocs &&
+		rights.SendStickers &&
+		rights.SendGifs &&
+		rights.SendGames &&
+		rights.SendInline &&
+		rights.SendPolls
+}
+
+func (tc *TelegramClient) isBoostsUnrestrict(ctx context.Context, portal *bridgev2.Portal) bool {
+	peerType, channelID, topicID, err := ids.ParsePortalID(portal.ID)
+	if err != nil || peerType != ids.PeerTypeChannel {
+		return false
+	}
+	if topicID != 0 {
+		portal, err = tc.main.Bridge.GetExistingPortalByKey(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0))
+		if err != nil || portal == nil {
+			return false
+		}
+	}
+	return portal.Metadata.(*PortalMetadata).GetBoostsUnrestrict()
+}
+
+func (tc *TelegramClient) fetchBoostsUnrestrict(ctx context.Context, channelID int64) (boostsUnrestrict, ok bool) {
+	accessHash, err := tc.ScopedStore.GetAccessHash(ctx, ids.PeerTypeChannel, channelID)
+	if err != nil {
+		zerolog.Ctx(ctx).Debug().Err(err).Int64("channel_id", channelID).Msg("Failed to get channel access hash to refresh boosts_unrestrict")
+		return false, false
+	}
+	fullChat, err := APICallWithUpdates(ctx, tc, func() (*tg.MessagesChatFull, error) {
+		return tc.client.API().ChannelsGetFullChannel(ctx, &tg.InputChannel{ChannelID: channelID, AccessHash: accessHash})
+	})
+	if err != nil {
+		zerolog.Ctx(ctx).Debug().Err(err).Int64("channel_id", channelID).Msg("Failed to get full channel to refresh boosts_unrestrict")
+		return false, false
+	}
+	channelFull, isChannelFull := fullChat.FullChat.(*tg.ChannelFull)
+	if !isChannelFull {
+		return false, false
+	}
+	return channelFull.BoostsUnrestrict > 0, true
+}
+
+func (tc *TelegramClient) getPowerLevelOverridesFromBannedRights(entity tg.ChatClass, dbr tg.ChatBannedRights, boostsUnrestrict bool) *bridgev2.PowerLevelOverrides {
 	var plo bridgev2.PowerLevelOverrides
 	plo.Ban = banUsersPowerLevel
 	plo.Kick = banUsersPowerLevel
@@ -965,9 +1135,11 @@ func (tc *TelegramClient) getPowerLevelOverridesFromBannedRights(entity tg.ChatC
 	plo.StateDefault = superadminPowerLevel
 	plo.UsersDefault = anyonePowerLevel
 	channel, isChannel := entity.(*tg.Channel)
-	if isChannel && !channel.Megagroup {
+	isBroadcast := isChannel && !channel.Megagroup
+	_, isCommunity := entity.(*tg.Community)
+	if isBroadcast {
 		plo.EventsDefault = postMessagesPowerLevel
-	} else if dbr.SendMessages {
+	} else if !boostsUnrestrict && isSendingDisabled(dbr) {
 		plo.EventsDefault = otherPowerLevel
 		if isChannel {
 			anonymousAdminMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(channel.ID))
@@ -986,7 +1158,7 @@ func (tc *TelegramClient) getPowerLevelOverridesFromBannedRights(entity tg.ChatC
 		event.BeeperDeleteChat:             0,
 	}
 
-	if _, isCommunity := entity.(*tg.Community); isCommunity {
+	if isCommunity {
 		plo.EventsDefault = nobodyPowerLevel
 		if dbr.ManageLinkedPeers {
 			plo.Events[event.StateSpaceChild] = *changeInfoPowerLevel
@@ -1013,17 +1185,27 @@ func (tc *TelegramClient) getPowerLevelOverridesFromBannedRights(entity tg.ChatC
 		plo.Events[event.StatePinnedEvents] = 0
 	}
 
-	if dbr.SendStickers {
+	if isBroadcast {
 		plo.Events[event.EventSticker] = *postMessagesPowerLevel
-	} else {
-		plo.Events[event.EventSticker] = 0
-	}
-
-	if dbr.SendPolls {
 		plo.Events[event.EventUnstablePollStart] = *postMessagesPowerLevel
+	} else if isCommunity {
+		plo.Events[event.EventSticker] = *nobodyPowerLevel
+		plo.Events[event.EventUnstablePollStart] = *nobodyPowerLevel
+	} else {
+		if dbr.SendStickers && !boostsUnrestrict {
+			plo.Events[event.EventSticker] = *otherPowerLevel
+		} else {
+			plo.Events[event.EventSticker] = 0
+		}
+
+		if dbr.SendPolls && !boostsUnrestrict {
+			plo.Events[event.EventUnstablePollStart] = *otherPowerLevel
+		} else {
+			plo.Events[event.EventUnstablePollStart] = 0
+		}
 	}
 
-	if dbr.SendReactions {
+	if dbr.SendReactions && !boostsUnrestrict {
 		plo.Events[event.EventReaction] = *otherPowerLevel
 	} else {
 		plo.Events[event.EventReaction] = 0

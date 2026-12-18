@@ -385,7 +385,7 @@ func (tc *TelegramClient) CreateGroup(ctx context.Context, params *bridgev2.Grou
 		return nil, fmt.Errorf("unexpected chat type: %T", chats[0])
 	} else {
 		portalKey := tc.makePortalKeyFromID(ids.PeerTypeChat, chat.ID, 0)
-		info, _, err := tc.wrapChatInfo(portalKey.ID, chat)
+		info, _, err := tc.wrapChatInfo(portalKey.ID, params.RoomID != "", false, chat)
 		if err != nil {
 			return nil, fmt.Errorf("failed to wrap created chat info: %w", err)
 		}

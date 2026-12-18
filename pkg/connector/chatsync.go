@@ -433,7 +433,7 @@ func (tc *TelegramClient) syncNormalDialog(
 		switch channel := chats[peer.ChannelID].(type) {
 		case *tg.Channel:
 			var mfm *memberFetchMeta
-			chatInfo, mfm, err = tc.wrapChatInfo(portal.ID, channel)
+			chatInfo, mfm, err = tc.wrapChatInfo(portal.ID, portal.RoomCreated.IsSet(), tc.isBoostsUnrestrict(ctx, portal), channel)
 			if err != nil {
 				log.Warn().Err(err).Msg("Failed to wrap channel info")
 				return nil
@@ -631,7 +631,7 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPee
 					CreatePortal: allowCreate,
 				},
 				GetChatInfoFunc: func(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
-					info, mfm, err := tc.wrapChatInfo(portal.ID, channel)
+					info, mfm, err := tc.wrapChatInfo(portal.ID, portal.MXID != "", tc.isBoostsUnrestrict(ctx, portal), channel)
 					if err != nil {
 						return nil, fmt.Errorf("%w: %w", ErrChatInfoUnavailable, err)
 					}
@@ -698,7 +698,7 @@ func (tc *TelegramClient) syncCommunityDialog(ctx context.Context, dialog *tg.Di
 	var chatInfo *bridgev2.ChatInfo
 	switch channel := chats[dialog.CommunityID].(type) {
 	case *tg.Community:
-		chatInfo, _, err = tc.wrapChatInfo(portal.ID, channel)
+		chatInfo, _, err = tc.wrapChatInfo(portal.ID, portal.RoomCreated.IsSet(), false, channel)
 		if err != nil {
 			log.Warn().Err(err).Msg("Failed to wrap community info")
 			return nil
@@ -733,9 +733,14 @@ func (tc *TelegramClient) syncCommunityDialog(ctx context.Context, dialog *tg.Di
 
 func (tc *TelegramClient) getChatInfoAndSyncForumTopics(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
 	info, err := tc.GetChatInfo(ctx, portal)
-	if err == nil && portal.Metadata.(*PortalMetadata).IsForumGeneral && !tc.metadata.IsBot {
-		_, channelID, _, _ := ids.ParsePortalID(portal.ID)
-		tc.syncForumTopicsInBackground(ctx, channelID)
+	if err == nil && info != nil && !tc.metadata.IsBot {
+		info.ExtraUpdates = bridgev2.MergeExtraUpdaters(info.ExtraUpdates, func(ctx context.Context, portal *bridgev2.Portal) bool {
+			if portal.Metadata.(*PortalMetadata).IsForumGeneral {
+				_, channelID, _, _ := ids.ParsePortalID(portal.ID)
+				tc.syncForumTopicsInBackground(ctx, channelID)
+			}
+			return false
+		})
 	}
 	return info, err
 }

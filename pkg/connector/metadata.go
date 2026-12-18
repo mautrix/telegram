@@ -62,6 +62,7 @@ type PortalMetadata struct {
 	IsSuperGroup      bool          `json:"is_supergroup,omitempty"`
 	IsForumGeneral    bool          `json:"is_forum_general,omitempty"`
 	IsCommunity       bool          `json:"is_community,omitempty"`
+	BoostsUnrestrict  bool          `json:"boosts_unrestrict,omitempty"`
 	ReadUpTo          int           `json:"read_up_to,omitempty"` // FIXME this shouldn't be here
 	AllowedReactions  []string      `json:"allowed_reactions"`
 	LastSync          jsontime.Unix `json:"last_sync,omitzero"`
@@ -75,6 +76,7 @@ type PortalMetadata struct {
 	SponsoredMessageRandomID  []byte              `json:"sponsored_message_random_id,omitempty"`
 	LastMessageOnSponsorFetch networkid.MessageID `json:"last_message_on_sponsor_fetch,omitempty"`
 
+	boostsUnrestrictLock sync.RWMutex
 	sponsoredMessageLock sync.Mutex
 	sponsoredMessageSeen *exsync.Set[int64]
 }
@@ -82,6 +84,20 @@ type PortalMetadata struct {
 func (pm *PortalMetadata) SetIsSuperGroup(isSupergroup bool) (changed bool) {
 	changed = pm.IsSuperGroup != isSupergroup
 	pm.IsSuperGroup = isSupergroup
+	return changed
+}
+
+func (pm *PortalMetadata) GetBoostsUnrestrict() bool {
+	pm.boostsUnrestrictLock.RLock()
+	defer pm.boostsUnrestrictLock.RUnlock()
+	return pm.BoostsUnrestrict
+}
+
+func (pm *PortalMetadata) SetBoostsUnrestrict(boostsUnrestrict bool) (changed bool) {
+	pm.boostsUnrestrictLock.Lock()
+	defer pm.boostsUnrestrictLock.Unlock()
+	changed = pm.BoostsUnrestrict != boostsUnrestrict
+	pm.BoostsUnrestrict = boostsUnrestrict
 	return changed
 }
 
