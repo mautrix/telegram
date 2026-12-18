@@ -174,6 +174,34 @@ loop:
 	return nil
 }
 
+// resyncPending reconciles pending updates with the state after a difference set it (TDLib process_postponed_pts_updates).
+// Outdated pending updates were already dropped by setState. Pending updates that continue the state are applied,
+// and if a gap still separates the state from the rest, the gap is re-armed so another difference recovers it.
+func (s *sequenceBox) resyncPending(ctx context.Context) error {
+	s.gaps.Clear()
+	_ = s.gapTimeout.Stop()
+	if len(s.pending) == 0 {
+		return nil
+	}
+
+	sort.SliceStable(s.pending, func(i, j int) bool {
+		return s.pending[i].start() < s.pending[j].start()
+	})
+	if first := s.pending[0]; checkGap(s.state, first.State, first.Count) == gapApply {
+		if err := s.applyPending(ctx); err != nil {
+			return err
+		}
+	}
+	if len(s.pending) == 0 {
+		return nil
+	}
+
+	s.gaps.Enable(s.state, s.pending[0].start())
+	_ = s.gapTimeout.Reset(fastgapTimeout)
+	s.log.Debug("Gap remains after difference", zap.Array("gap", s.gaps))
+	return nil
+}
+
 // trimStale releases pending updates that are already outdated, which would otherwise stay pinned until the next contiguous update arrives.
 func (s *sequenceBox) trimStale() {
 	cursor := 0

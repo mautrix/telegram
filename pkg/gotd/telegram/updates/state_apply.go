@@ -33,39 +33,26 @@ func (s *internalState) applySeq(ctx context.Context, state int, updates []updat
 	return nil
 }
 
-func (s *internalState) applyCombined(ctx context.Context, comb *tg.UpdatesCombined) (ptsChanged bool, err error) {
+func (s *internalState) applyCombined(ctx context.Context, comb *tg.UpdatesCombined) (bool, error) {
 	ctx, span := s.tracer.Start(ctx, "internalState.applyCombined")
 	defer span.End()
 
-	var (
-		ents = entities{
-			Users: comb.Users,
-			Chats: comb.Chats,
-		}
-	)
+	ents := entities{
+		Users: comb.Users,
+		Chats: comb.Chats,
+	}
 	sortUpdatesByPts(comb.Updates)
 
-	nonChannelUpdates := comb.Updates[:0]
+	others := comb.Updates[:0]
+	var ptsChanged bool
 	for _, u := range comb.Updates {
-		switch u := u.(type) {
-		case *tg.UpdatePtsChanged:
+		if _, ok := u.(*tg.UpdatePtsChanged); ok {
 			ptsChanged = true
 			continue
-		case *tg.UpdateChannelTooLong:
-			s.channelsLock.Lock()
-			st, ok := s.channels[u.ChannelID]
-			s.channelsLock.Unlock()
-			if !ok {
-				s.log.Info("ChannelTooLong for channel that is not in the internalState, update ignored", zap.Int64("channel_id", u.ChannelID))
-				continue
-			}
-			if err := s.pushToChannel(ctx, st, channelUpdate{
-				update:   u,
-				entities: ents,
-				span:     trace.SpanContextFromContext(ctx),
-			}); err != nil {
-				return false, err
-			}
+		}
+		if routed, err := s.routeChannelUpdate(ctx, u, ents, comb.Date); err != nil {
+			return false, err
+		} else if routed {
 			continue
 		}
 
@@ -73,37 +60,23 @@ func (s *internalState) applyCombined(ctx context.Context, comb *tg.UpdatesCombi
 			if err := s.handlePts(ctx, pts, ptsCount, u, ents); err != nil {
 				return false, err
 			}
-		}
-
-		if channelID, pts, ptsCount, ok, err := tg.IsChannelPtsUpdate(u); ok {
-			if err != nil {
-				s.log.Debug("Invalid channel update", zap.Error(err)) //, zap.Any("update", u))
-				continue
-			}
-			if err := s.handleChannel(ctx, channelID, comb.Date, pts, ptsCount, channelUpdate{
-				update:   u,
-				entities: ents,
-				span:     trace.SpanContextFromContext(ctx),
-			}); err != nil {
-				return false, err
-			}
-		} else {
-			nonChannelUpdates = append(nonChannelUpdates, u)
-		}
-
-		if qts, ok := tg.IsQtsUpdate(u); ok {
+		} else if qts, ok := tg.IsQtsUpdate(u); ok {
 			if err := s.handleQts(ctx, qts, u, ents); err != nil {
 				return false, err
 			}
+		} else {
+			others = append(others, u)
 		}
 	}
 
-	if err := s.handler.Handle(ctx, &tg.Updates{
-		Updates: nonChannelUpdates,
-		Users:   ents.Users,
-		Chats:   ents.Chats,
-	}); err != nil {
-		return false, err
+	if len(others) > 0 {
+		if err := s.handler.Handle(ctx, &tg.Updates{
+			Updates: others,
+			Users:   ents.Users,
+			Chats:   ents.Chats,
+		}); err != nil {
+			return false, err
+		}
 	}
 
 	setDate, setSeq := comb.Date > s.date, comb.Seq > 0
@@ -128,6 +101,38 @@ func (s *internalState) applyCombined(ctx context.Context, comb *tg.UpdatesCombi
 	}
 
 	return ptsChanged, nil
+}
+
+// routeChannelUpdate passes u to the worker of its channel if it belongs to a channel pts sequence
+// (a channel pts update or updateChannelTooLong) and reports whether it did so.
+func (s *internalState) routeChannelUpdate(ctx context.Context, u tg.UpdateClass, ents entities, date int) (bool, error) {
+	if long, ok := u.(*tg.UpdateChannelTooLong); ok {
+		s.channelsLock.Lock()
+		st, ok := s.channels[long.ChannelID]
+		s.channelsLock.Unlock()
+		if !ok {
+			s.log.Info("ChannelTooLong for channel that is not in the internalState, update ignored", zap.Int64("channel_id", long.ChannelID))
+			return true, nil
+		}
+		return true, s.pushToChannel(ctx, st, channelUpdate{
+			update:   long,
+			entities: ents,
+			span:     trace.SpanContextFromContext(ctx),
+		})
+	}
+
+	channelID, pts, ptsCount, ok, err := tg.IsChannelPtsUpdate(u)
+	if !ok {
+		return false, nil
+	} else if err != nil {
+		s.log.Debug("Invalid channel update", zap.Error(err))
+		return true, nil
+	}
+	return true, s.handleChannel(ctx, channelID, date, pts, ptsCount, channelUpdate{
+		update:   u,
+		entities: ents,
+		span:     trace.SpanContextFromContext(ctx),
+	})
 }
 
 func (s *internalState) applyPts(ctx context.Context, state int, updates []update) error {

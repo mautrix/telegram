@@ -258,27 +258,33 @@ func (s *channelState) getDifference(ctx context.Context) error {
 
 	switch diff := diff.(type) {
 	case *tg.UpdatesChannelDifference:
-		if len(diff.OtherUpdates) > 0 {
-			select {
-			case s.out <- tracedUpdate{
-				span: trace.SpanContextFromContext(ctx),
-				update: &tg.Updates{
-					Updates: diff.OtherUpdates,
-					Users:   diff.Users,
-					Chats:   diff.Chats,
-				},
-			}:
-			case <-ctx.Done():
-				return ctx.Err()
+		// Other updates of this channel are dispatched directly without the pts gap check, like TDLib
+		// process_get_channel_difference_updates. Sending them through internalState would route them back
+		// here only after the pts is set to diff.Pts, which would make the gap check drop them as outdated.
+		updates := make([]tg.UpdateClass, 0, len(diff.NewMessages)+len(diff.OtherUpdates))
+		rest := make([]tg.UpdateClass, 0, len(diff.OtherUpdates))
+		var foreign []tg.UpdateClass
+		for _, u := range diff.OtherUpdates {
+			if _, ok := u.(*tg.UpdateMessageID); ok {
+				updates = append(updates, u)
+			} else if long, ok := u.(*tg.UpdateChannelTooLong); ok && long.ChannelID == s.channelID {
+				// This difference is the recovery itself.
+			} else if s.foreignUpdate(u) {
+				foreign = append(foreign, u)
+			} else {
+				rest = append(rest, u)
 			}
 		}
+		updates = append(updates, msgsToUpdates(diff.NewMessages, true)...)
+		sortUpdatesByPts(rest)
+		updates = append(updates, rest...)
 
-		if len(diff.NewMessages) > 0 {
+		if len(updates) > 0 {
 			if err := s.onEntities(ctx, diff.Users, diff.Chats); err != nil {
 				s.log.Error("Handle entities error (getDifference)", zap.Error(err))
 			}
 			if err := s.handler.Handle(ctx, &tg.Updates{
-				Updates: msgsToUpdates(diff.NewMessages, true),
+				Updates: updates,
 				Users:   diff.Users,
 				Chats:   diff.Chats,
 			}); err != nil {
@@ -289,6 +295,21 @@ func (s *channelState) getDifference(ctx context.Context) error {
 			}
 		}
 
+		if len(foreign) > 0 {
+			select {
+			case s.out <- tracedUpdate{
+				span: trace.SpanContextFromContext(ctx),
+				update: &tg.Updates{
+					Updates: foreign,
+					Users:   diff.Users,
+					Chats:   diff.Chats,
+				},
+			}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+
 		if s.isRemoved() {
 			if err := s.storage.SetChannelPts(context.WithoutCancel(ctx), s.selfID, s.channelID, diff.Pts); err != nil {
 				s.log.Warn("SetChannelPts error (getDifference after remove)", zap.Error(err))
@@ -296,11 +317,19 @@ func (s *channelState) getDifference(ctx context.Context) error {
 			return nil
 		}
 
+		// Don't advance pts if the context is done, so that the next difference re-delivers the updates.
+		if err := ctx.Err(); err != nil {
+			return errors.Wrap(err, "apply channel difference")
+		}
+
 		if err := s.storage.SetChannelPts(ctx, s.selfID, s.channelID, diff.Pts); err != nil {
 			s.log.Warn("SetChannelPts error (getDifference)", zap.Error(err))
 		}
 
 		s.pts.SetState(diff.Pts, "updates.channelDifference")
+		if err := s.pts.resyncPending(ctx); err != nil {
+			return errors.Wrap(err, "apply pending")
+		}
 		if seconds, ok := diff.GetTimeout(); ok {
 			s.diffTimeout = time.Now().Add(time.Second * time.Duration(seconds))
 		}
@@ -369,6 +398,20 @@ func (s *channelState) waitIgnoringUpdates(ctx context.Context, dur time.Duratio
 			return ctx.Err()
 		}
 	}
+}
+
+// foreignUpdate reports whether u belongs to a sequence other than this channel's pts.
+func (s *channelState) foreignUpdate(u tg.UpdateClass) bool {
+	if channelID, _, _, ok, _ := tg.IsChannelPtsUpdate(u); ok {
+		return channelID != s.channelID
+	}
+	if _, _, ok := tg.IsPtsUpdate(u); ok {
+		return true
+	}
+	if _, ok := tg.IsQtsUpdate(u); ok {
+		return true
+	}
+	return false
 }
 
 func (s *channelState) getDifferenceLogger(ctx context.Context) {
