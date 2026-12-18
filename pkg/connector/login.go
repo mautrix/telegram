@@ -235,6 +235,7 @@ func (bl *baseLogin) makeClient(ctx context.Context, dispatcher *tg.UpdateDispat
 			Logger:  zaplog.Named("login_update_manager"),
 		}),
 		NoUpdates: true,
+		DCList:    bl.main.Config.DCList(),
 	})
 
 	bl.ctx, bl.cancel = context.WithTimeoutCause(log.WithContext(bl.main.Bridge.BackgroundCtx), LoginTimeout, ErrLoginTimeout)
