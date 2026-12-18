@@ -63,6 +63,8 @@ type StarGift struct {
 	PeerColorAvailable bool
 	// Auction field of StarGift.
 	Auction bool
+	// New field of StarGift.
+	New bool
 	// Identifier of the gift
 	ID int64
 	// Sticker¹ that represents the gift.
@@ -212,6 +214,9 @@ func (s *StarGift) Zero() bool {
 	if !(s.Auction == false) {
 		return false
 	}
+	if !(s.New == false) {
+		return false
+	}
 	if !(s.ID == 0) {
 		return false
 	}
@@ -297,6 +302,7 @@ func (s *StarGift) FillFrom(from interface {
 	GetLimitedPerUser() (value bool)
 	GetPeerColorAvailable() (value bool)
 	GetAuction() (value bool)
+	GetNew() (value bool)
 	GetID() (value int64)
 	GetSticker() (value DocumentClass)
 	GetStars() (value int64)
@@ -326,6 +332,7 @@ func (s *StarGift) FillFrom(from interface {
 	s.LimitedPerUser = from.GetLimitedPerUser()
 	s.PeerColorAvailable = from.GetPeerColorAvailable()
 	s.Auction = from.GetAuction()
+	s.New = from.GetNew()
 	s.ID = from.GetID()
 	s.Sticker = from.GetSticker()
 	s.Stars = from.GetStars()
@@ -459,6 +466,11 @@ func (s *StarGift) TypeInfo() tdp.Type {
 			Null:       !s.Flags.Has(11),
 		},
 		{
+			Name:       "New",
+			SchemaName: "new",
+			Null:       !s.Flags.Has(14),
+		},
+		{
 			Name:       "ID",
 			SchemaName: "id",
 		},
@@ -585,6 +597,9 @@ func (s *StarGift) SetFlags() {
 	}
 	if !(s.Auction == false) {
 		s.Flags.Set(11)
+	}
+	if !(s.New == false) {
+		s.Flags.Set(14)
 	}
 	if !(s.AvailabilityRemains == 0) {
 		s.Flags.Set(0)
@@ -755,6 +770,7 @@ func (s *StarGift) DecodeBare(b *bin.Buffer) error {
 	s.LimitedPerUser = s.Flags.Has(8)
 	s.PeerColorAvailable = s.Flags.Has(10)
 	s.Auction = s.Flags.Has(11)
+	s.New = s.Flags.Has(14)
 	{
 		value, err := b.Long()
 		if err != nil {
@@ -1034,6 +1050,25 @@ func (s *StarGift) GetAuction() (value bool) {
 		return
 	}
 	return s.Flags.Has(11)
+}
+
+// SetNew sets value of New conditional field.
+func (s *StarGift) SetNew(value bool) {
+	if value {
+		s.Flags.Set(14)
+		s.New = true
+	} else {
+		s.Flags.Unset(14)
+		s.New = false
+	}
+}
+
+// GetNew returns value of New conditional field.
+func (s *StarGift) GetNew() (value bool) {
+	if s == nil {
+		return
+	}
+	return s.Flags.Has(14)
 }
 
 // GetID returns value of ID field.

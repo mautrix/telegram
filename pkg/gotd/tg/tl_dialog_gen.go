@@ -55,6 +55,8 @@ type Dialog struct {
 	//  1) https://core.telegram.org/api/forum
 	//  2) https://core.telegram.org/method/channels.toggleViewForumAsMessages
 	ViewForumAsMessages bool
+	// Spam field of Dialog.
+	Spam bool
 	// The chat
 	Peer PeerClass
 	// The latest message ID
@@ -135,6 +137,9 @@ func (d *Dialog) Zero() bool {
 	if !(d.ViewForumAsMessages == false) {
 		return false
 	}
+	if !(d.Spam == false) {
+		return false
+	}
 	if !(d.Peer == nil) {
 		return false
 	}
@@ -192,6 +197,7 @@ func (d *Dialog) FillFrom(from interface {
 	GetPinned() (value bool)
 	GetUnreadMark() (value bool)
 	GetViewForumAsMessages() (value bool)
+	GetSpam() (value bool)
 	GetPeer() (value PeerClass)
 	GetTopMessage() (value int)
 	GetReadInboxMaxID() (value int)
@@ -209,6 +215,7 @@ func (d *Dialog) FillFrom(from interface {
 	d.Pinned = from.GetPinned()
 	d.UnreadMark = from.GetUnreadMark()
 	d.ViewForumAsMessages = from.GetViewForumAsMessages()
+	d.Spam = from.GetSpam()
 	d.Peer = from.GetPeer()
 	d.TopMessage = from.GetTopMessage()
 	d.ReadInboxMaxID = from.GetReadInboxMaxID()
@@ -273,6 +280,11 @@ func (d *Dialog) TypeInfo() tdp.Type {
 			Name:       "ViewForumAsMessages",
 			SchemaName: "view_forum_as_messages",
 			Null:       !d.Flags.Has(6),
+		},
+		{
+			Name:       "Spam",
+			SchemaName: "spam",
+			Null:       !d.Flags.Has(7),
 		},
 		{
 			Name:       "Peer",
@@ -344,6 +356,9 @@ func (d *Dialog) SetFlags() {
 	}
 	if !(d.ViewForumAsMessages == false) {
 		d.Flags.Set(6)
+	}
+	if !(d.Spam == false) {
+		d.Flags.Set(7)
 	}
 	if !(d.Pts == 0) {
 		d.Flags.Set(0)
@@ -437,6 +452,7 @@ func (d *Dialog) DecodeBare(b *bin.Buffer) error {
 	d.Pinned = d.Flags.Has(2)
 	d.UnreadMark = d.Flags.Has(3)
 	d.ViewForumAsMessages = d.Flags.Has(6)
+	d.Spam = d.Flags.Has(7)
 	{
 		value, err := DecodePeer(b)
 		if err != nil {
@@ -584,6 +600,25 @@ func (d *Dialog) GetViewForumAsMessages() (value bool) {
 		return
 	}
 	return d.Flags.Has(6)
+}
+
+// SetSpam sets value of Spam conditional field.
+func (d *Dialog) SetSpam(value bool) {
+	if value {
+		d.Flags.Set(7)
+		d.Spam = true
+	} else {
+		d.Flags.Unset(7)
+		d.Spam = false
+	}
+}
+
+// GetSpam returns value of Spam conditional field.
+func (d *Dialog) GetSpam() (value bool) {
+	if d == nil {
+		return
+	}
+	return d.Flags.Has(7)
 }
 
 // GetPeer returns value of Peer field.
