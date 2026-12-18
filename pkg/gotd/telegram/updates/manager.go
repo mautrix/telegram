@@ -188,7 +188,10 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 		var leftChannelsLock sync.Mutex
 		var serialCheckLock sync.Mutex
 		var floodWaitUntil time.Time
+		var totalFloodWait time.Duration
 		var floodWaited atomic.Bool
+		const maxFloodWait = 10 * time.Second
+		const maxTotalFloodWait = 30 * time.Second
 		checkGroup, checkCtx := errgroup.WithContext(ctx)
 		checkGroup.SetLimit(4)
 		for channelID, tuple := range channels {
@@ -206,7 +209,6 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 					serialCheckLock.Lock()
 					locked = true
 				}
-				const maxFloodWait = 10 * time.Second
 				var isMember bool
 				var err error
 				for attempt := 0; attempt < 2; attempt++ {
@@ -240,8 +242,19 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 					if wait > maxFloodWait {
 						break
 					}
-					if until.After(floodWaitUntil) {
+					now := time.Now()
+					extra := until.Sub(floodWaitUntil)
+					if floodWaitUntil.IsZero() || now.After(floodWaitUntil) {
+						extra = until.Sub(now)
+					}
+					if extra > 0 {
+						if totalFloodWait+extra > maxTotalFloodWait {
+							break
+						}
+						totalFloodWait += extra
 						floodWaitUntil = until
+					} else if totalFloodWait >= maxTotalFloodWait {
+						break
 					}
 				}
 				if locked {
