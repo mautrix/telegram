@@ -1059,7 +1059,7 @@ func (tc *TelegramClient) getPowerLevelOverridesFromBannedRights(entity tg.ChatC
 		event.StatePowerLevels:             85,
 		event.StateHistoryVisibility:       85,
 		event.StateBeeperDisappearingTimer: 85,
-		event.BeeperDeleteChat:             *creatorPowerLevel,
+		event.BeeperDeleteChat:             0,
 	}
 
 	if isCommunity {

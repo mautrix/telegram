@@ -23,6 +23,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/klauspost/compress/gzip"
 	"github.com/rs/zerolog"
@@ -114,6 +115,8 @@ type ConvertedSticker struct {
 	Size              int
 }
 
+const stickerConvertTimeout = 30 * time.Second
+
 func (c *AnimatedStickerConfig) convertWebm(ctx context.Context, src *os.File) *ConvertedSticker {
 	if !c.ConvertFromWebm || c.Target == "webm" || c.Target == "disable" {
 		return nil
@@ -123,6 +126,8 @@ func (c *AnimatedStickerConfig) convertWebm(ctx context.Context, src *os.File) *
 		log.Warn().Msg("Not converting webm sticker as ffmpeg is not installed")
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, stickerConvertTimeout)
+	defer cancel()
 	var newPath string
 	var err error
 	switch c.Target {
@@ -208,6 +213,8 @@ func CompressGZip(src *os.File) (replPath string, err error) {
 	return tempFile.Name(), nil
 }
 
+const maxExtractedLottieSize = 8 * 1024 * 1024
+
 func extractGZip(src *os.File) (*ConvertedSticker, error) {
 	reader, err := gzip.NewReader(src)
 	if err != nil {
@@ -223,8 +230,12 @@ func extractGZip(src *os.File) (*ConvertedSticker, error) {
 	defer func() {
 		_ = replFile.Close()
 	}()
-	n, err := io.Copy(replFile, reader)
+	n, err := io.Copy(replFile, io.LimitReader(reader, maxExtractedLottieSize+1))
+	if err == nil && n > maxExtractedLottieSize {
+		err = fmt.Errorf("extracted size is over %d bytes", maxExtractedLottieSize)
+	}
 	if err != nil {
+		_ = os.Remove(replFile.Name())
 		return nil, fmt.Errorf("failed to extract lottie gzip: %w", err)
 	}
 	return &ConvertedSticker{
@@ -254,6 +265,8 @@ func (c *AnimatedStickerConfig) convert(ctx context.Context, src *os.File) *Conv
 		return nil
 	}
 	outputFilename := src.Name() + "." + c.Target
+	ctx, cancel := context.WithTimeout(ctx, stickerConvertTimeout)
+	defer cancel()
 
 	var thumbnailData []byte
 	var mimeType, thumbnailMIMEType string
