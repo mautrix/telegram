@@ -1916,10 +1916,7 @@ func (tc *TelegramClient) onChatDefaultBannedRights(ctx context.Context, entitie
 	if err := resultToError(res); err != nil || channelID == 0 {
 		return err
 	}
-	if _, isCommunity := entity.(*tg.Community); isCommunity {
-		return nil
-	}
-	if channel, ok := entity.(*tg.Channel); ok && !channel.Megagroup {
+	if channel, ok := entity.(*tg.Channel); !ok || !channel.Megagroup {
 		return nil
 	}
 	topics, err := tc.main.Store.Topic.GetAll(ctx, channelID)
