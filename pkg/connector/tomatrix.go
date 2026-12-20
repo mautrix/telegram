@@ -700,6 +700,7 @@ func (tc *TelegramClient) addButtons(
 				// TODO password buttons could probably be supported if invocations could be sent as encrypted to-device events
 				if !action.RequiresPassword {
 					out.ID = fmt.Sprintf("%s%x", callbackButtonPrefix, action.Data)
+					buttonHashData = append(buttonHashData, out.ID...)
 					out.Action = &event.ButtonAction{
 						Type: event.ButtonActionTypeCommand,
 						Command: &cmdschema.EventContent{
@@ -719,7 +720,6 @@ func (tc *TelegramClient) addButtons(
 					Text: action.CopyText,
 				}
 			}
-			buttonHashData = append(buttonHashData, out.ID...)
 			buttonHashData = append(buttonHashData, btn.Text...)
 			buttonHashData = append(buttonHashData, out.Style...)
 			if out.Action != nil {
