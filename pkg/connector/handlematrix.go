@@ -100,8 +100,18 @@ func uploadPartSize(size int64) int {
 	return partSize
 }
 
-func cancelChatResyncIfAlreadyDone(ctx context.Context, portal *bridgev2.Portal) *bridgev2.EventHandlingResult {
-	if time.Since(portal.Metadata.(*PortalMetadata).LastSync.Time) < 24*time.Hour {
+func (tc *TelegramClient) hasDeleteCapMeta(portalID networkid.PortalID, meta *PortalMetadata) bool {
+	peerType, _, topicID, err := ids.ParsePortalID(portalID)
+	if err != nil || (peerType != ids.PeerTypeChat && (peerType != ids.PeerTypeChannel || topicID == ids.TopicIDSpaceRoom)) {
+		return true
+	}
+	_, ok := meta.CanDeleteForEveryone[tc.telegramUserID]
+	return ok
+}
+
+func (tc *TelegramClient) cancelChatResyncIfAlreadyDone(ctx context.Context, portal *bridgev2.Portal) *bridgev2.EventHandlingResult {
+	meta := portal.Metadata.(*PortalMetadata)
+	if time.Since(meta.LastSync.Time) < 24*time.Hour && tc.hasDeleteCapMeta(portal.ID, meta) {
 		return new(bridgev2.EventHandlingResultIgnored)
 	}
 	return nil
@@ -114,13 +124,13 @@ func (tc *TelegramClient) HandleMatrixViewingChat(ctx context.Context, msg *brid
 	_, _, topicID, _ := ids.ParsePortalID(msg.Portal.PortalKey.ID)
 	// TODO sync topic parent space
 	meta := msg.Portal.Metadata.(*PortalMetadata)
-	if (topicID == 0 && !meta.FullSynced) || time.Since(meta.LastSync.Time) > 24*time.Hour {
+	if !tc.hasDeleteCapMeta(msg.Portal.PortalKey.ID, meta) || (topicID == 0 && !meta.FullSynced) || time.Since(meta.LastSync.Time) > 24*time.Hour {
 		tc.userLogin.QueueRemoteEvent(&simplevent.ChatResync{
 			EventMeta: simplevent.EventMeta{
 				Type:      bridgev2.RemoteEventChatResync,
 				PortalKey: msg.Portal.PortalKey,
 
-				PreHandleWithResultFunc: cancelChatResyncIfAlreadyDone,
+				PreHandleWithResultFunc: tc.cancelChatResyncIfAlreadyDone,
 			},
 			GetChatInfoFunc: tc.getChatInfoAndSyncForumTopics,
 		})
@@ -1329,7 +1339,7 @@ func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *brid
 				Type:      bridgev2.RemoteEventChatResync,
 				PortalKey: msg.Portal.PortalKey,
 
-				PreHandleWithResultFunc: cancelChatResyncIfAlreadyDone,
+				PreHandleWithResultFunc: tc.cancelChatResyncIfAlreadyDone,
 			},
 			GetChatInfoFunc: tc.GetChatInfo,
 		})

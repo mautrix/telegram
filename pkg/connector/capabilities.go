@@ -306,7 +306,7 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 		}
 		// Minigroups can always be deleted, non-creators leave instead
 		feat.DeleteChat = true
-		if portalMetadata.CanDeleteForEveryone[tc.telegramUserID] {
+		if canDelete, known := portalMetadata.CanDeleteForEveryone[tc.telegramUserID]; !known || canDelete {
 			baseID += "+delete_for_everyone"
 			feat.DeleteChatForEveryone = true
 		}
@@ -322,7 +322,8 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 			event.MemberActionLeave:  event.CapLevelFullySupported,
 		}
 		// Group creators can delete the chat for everyone, unless it's a large channel
-		if portalMetadata.CanDeleteForEveryone[tc.telegramUserID] && (portalMetadata.ParticipantsCount < 1000 || topicID > 0) {
+		canDelete, known := portalMetadata.CanDeleteForEveryone[tc.telegramUserID]
+		if (topicID > 0 && canDelete) || (topicID == 0 && (!known || canDelete) && portalMetadata.ParticipantsCount < 1000) {
 			baseID += "+delete_for_everyone"
 			feat.DeleteChatForEveryone = true
 		}

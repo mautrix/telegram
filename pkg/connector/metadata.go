@@ -110,18 +110,14 @@ func (pm *PortalMetadata) SetEditTimeLimit(userID int64, hasEditTimeLimit bool) 
 }
 
 func (pm *PortalMetadata) SetCanDeleteForEveryone(userID int64, canDelete bool) (changed bool) {
-	if pm.CanDeleteForEveryone[userID] == canDelete {
+	if existing, ok := pm.CanDeleteForEveryone[userID]; ok && existing == canDelete {
 		return false
 	}
 	canDeleteForEveryone := maps.Clone(pm.CanDeleteForEveryone)
-	if canDelete {
-		if canDeleteForEveryone == nil {
-			canDeleteForEveryone = make(map[int64]bool)
-		}
-		canDeleteForEveryone[userID] = true
-	} else {
-		delete(canDeleteForEveryone, userID)
+	if canDeleteForEveryone == nil {
+		canDeleteForEveryone = make(map[int64]bool)
 	}
+	canDeleteForEveryone[userID] = canDelete
 	pm.CanDeleteForEveryone = canDeleteForEveryone
 	return true
 }
