@@ -376,6 +376,7 @@ func (tc *TelegramClient) backfillPushedMessage(ctx context.Context, portalKey n
 		Resolver:             tc.resolver,
 		Device:               tc.main.deviceConfig(),
 		NoUpdates:            true,
+		DCList:               tc.main.Config.DCList(),
 	})
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

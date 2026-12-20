@@ -30,6 +30,7 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-telegram/pkg/connector/media"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram/dcs"
 )
 
 var _ bridgev2.ConfigValidatingNetwork = (*TelegramConnector)(nil)
@@ -65,6 +66,7 @@ type ProxyConfig struct {
 type TelegramConfig struct {
 	APIID   int    `yaml:"api_id"`
 	APIHash string `yaml:"api_hash"`
+	TestDC  bool   `yaml:"test_dc"`
 
 	DeviceInfo      DeviceInfo                  `yaml:"device_info"`
 	AnimatedSticker media.AnimatedStickerConfig `yaml:"animated_sticker"`
@@ -117,6 +119,13 @@ func (c TelegramConfig) ShouldBridgeDeletion(deletedMessageCount int) bool {
 	return c.MaxTelegramDelete < 0 || deletedMessageCount <= c.MaxTelegramDelete
 }
 
+func (c TelegramConfig) DCList() dcs.List {
+	if c.TestDC {
+		return dcs.Test()
+	}
+	return dcs.Prod()
+}
+
 type DisplaynameParams struct {
 	FullName  string
 	FirstName string
@@ -166,6 +175,7 @@ func upgradeConfig(helper up.Helper) {
 	bridgeconfig.CopyToOtherLocation(helper, up.Str, []string{"app_hash"}, []string{"api_hash"})
 	helper.Copy(up.Int, "api_id")
 	helper.Copy(up.Str, "api_hash")
+	helper.Copy(up.Bool, "test_dc")
 	helper.Copy(up.Str|up.Null, "device_info", "device_model")
 	helper.Copy(up.Str|up.Null, "device_info", "system_version")
 	helper.Copy(up.Str|up.Null, "device_info", "app_version")

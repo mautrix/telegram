@@ -1,6 +1,8 @@
 # Get your own API keys at https://my.telegram.org/apps
 api_id: 12345
 api_hash: tjyd5yge35lbodk1xwzw2jstp90k55qz
+# Use Telegram's test DC instead of production?
+test_dc: false
 
 # Device info shown in the Telegram device list.
 device_info:

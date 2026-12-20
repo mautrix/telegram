@@ -264,6 +264,7 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		PingTimeout:          time.Duration(tc.Config.Ping.TimeoutSeconds) * time.Second,
 		PingInterval:         time.Duration(tc.Config.Ping.IntervalSeconds) * time.Second,
 		Device:               tc.deviceConfig(),
+		DCList:               tc.Config.DCList(),
 	})
 
 	client.telegramFmtParams = &telegramfmt.FormatParams{
@@ -774,6 +775,7 @@ func (tc *TelegramClient) logoutWithNewClient(ctx context.Context) error {
 		Resolver:             tc.resolver,
 		Device:               tc.main.deviceConfig(),
 		NoUpdates:            true,
+		DCList:               tc.main.Config.DCList(),
 	})
 	return client.Run(ctx, func(ctx context.Context) error {
 		_, err := client.API().AuthLogOut(ctx)

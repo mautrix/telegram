@@ -52,6 +52,9 @@ func (tc *TelegramConnector) validateProxyConfig() error {
 			return fmt.Errorf("invalid proxy URL: %w", err)
 		}
 	}
+	if tc.Config.ProxyConfig.Type == "mtproxy" && tc.Config.TestDC {
+		return errors.New("mtproxy is not supported with test DCs")
+	}
 	return nil
 }
 
