@@ -67,7 +67,7 @@ func (tc *TelegramConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilit
 }
 
 func (tc *TelegramConnector) GetBridgeInfoVersion() (info, capabilities int) {
-	return 1, 22
+	return 1, 23
 }
 
 // TODO get these from getConfig instead of hardcoding?
@@ -238,7 +238,7 @@ func viewLimitedFileCaps(base event.FileFeatureMap) event.FileFeatureMap {
 var telegramTimers = makeTimerList()
 
 func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
-	baseID := "fi.mau.telegram.capabilities.2026_11_18"
+	baseID := "fi.mau.telegram.capabilities.2026_12_20"
 	if ffmpeg.Supported() {
 		baseID += "+ffmpeg"
 	}
@@ -306,7 +306,10 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 		}
 		// Minigroups can always be deleted, non-creators leave instead
 		feat.DeleteChat = true
-		feat.DeleteChatForEveryone = true
+		if portalMetadata.CanDeleteForEveryone[tc.telegramUserID] {
+			baseID += "+delete_for_everyone"
+			feat.DeleteChatForEveryone = true
+		}
 		if !tc.metadata.IsBot {
 			feat.EditMaxAge = ptr.Ptr(jsontime.S(EditMaxAge))
 		}
@@ -319,10 +322,9 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 			event.MemberActionLeave:  event.CapLevelFullySupported,
 		}
 		// Group creators can delete the chat for everyone, unless it's a large channel
-		if portalMetadata.ParticipantsCount < 1000 || topicID > 0 {
+		if portalMetadata.CanDeleteForEveryone[tc.telegramUserID] && (portalMetadata.ParticipantsCount < 1000 || topicID > 0) {
+			baseID += "+delete_for_everyone"
 			feat.DeleteChatForEveryone = true
-		} else {
-			baseID += "+large"
 		}
 		// Anyone can delete a non-topic channel for themselves by leaving it
 		feat.DeleteChat = topicID == 0

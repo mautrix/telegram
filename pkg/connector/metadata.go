@@ -68,7 +68,8 @@ type PortalMetadata struct {
 	FullSynced        bool          `json:"full_synced,omitempty"`
 	ParticipantsCount int           `json:"member_count,omitempty"`
 
-	EditTimeLimit map[int64]bool `json:"edit_time_limit,omitempty"`
+	EditTimeLimit        map[int64]bool `json:"edit_time_limit,omitempty"`
+	CanDeleteForEveryone map[int64]bool `json:"can_delete_for_everyone,omitempty"`
 
 	SponsoredMessagePollTS    jsontime.Unix       `json:"sponsored_message_poll_ts,omitzero"`
 	SponsoredMessageEventID   id.EventID          `json:"sponsored_message_event_id,omitempty"`
@@ -105,6 +106,23 @@ func (pm *PortalMetadata) SetEditTimeLimit(userID int64, hasEditTimeLimit bool) 
 		delete(editTimeLimit, userID)
 	}
 	pm.EditTimeLimit = editTimeLimit
+	return true
+}
+
+func (pm *PortalMetadata) SetCanDeleteForEveryone(userID int64, canDelete bool) (changed bool) {
+	if pm.CanDeleteForEveryone[userID] == canDelete {
+		return false
+	}
+	canDeleteForEveryone := maps.Clone(pm.CanDeleteForEveryone)
+	if canDelete {
+		if canDeleteForEveryone == nil {
+			canDeleteForEveryone = make(map[int64]bool)
+		}
+		canDeleteForEveryone[userID] = true
+	} else {
+		delete(canDeleteForEveryone, userID)
+	}
+	pm.CanDeleteForEveryone = canDeleteForEveryone
 	return true
 }
 

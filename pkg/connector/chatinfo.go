@@ -141,13 +141,14 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.C
 		ExcludeChangesFromTimeline: true,
 	}
 	var mfm memberFetchMeta
-	var isMegagroup, isForumGeneral, isCommunity, editTimeLimit, left bool
+	var isMegagroup, isForumGeneral, isCommunity, editTimeLimit, canDeleteForEveryone, left bool
 	var avatarErr error
 	var ownPL *int
 	switch chat := rawChat.(type) {
 	case *tg.Chat:
 		info.Name = &chat.Title
 		info.Members.TotalMemberCount = chat.ParticipantsCount
+		canDeleteForEveryone = chat.Creator
 		info.Avatar, avatarErr = tc.convertChatPhoto(chat.AsInputPeer(), chat.Photo)
 		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights)
 		left = chat.Left
@@ -181,6 +182,11 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.C
 			info.ParentID = ptr.Ptr(networkid.PortalID(""))
 		}
 		_, _, topicID, _ := ids.ParsePortalID(portalID)
+		if topicID > 0 {
+			canDeleteForEveryone = canDeleteTopicForEveryone(chat)
+		} else if topicID == 0 {
+			canDeleteForEveryone = chat.Creator
+		}
 		if chat.Forum {
 			if topicID == ids.TopicIDSpaceRoom {
 				info.Type = ptr.Ptr(database.RoomTypeSpace)
@@ -243,6 +249,7 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.C
 		changed = meta.SetIsCommunity(isCommunity) || changed
 		changed = meta.SetIsForumGeneral(isForumGeneral) || changed
 		changed = meta.SetEditTimeLimit(tc.telegramUserID, editTimeLimit) || changed
+		changed = meta.SetCanDeleteForEveryone(tc.telegramUserID, canDeleteForEveryone) || changed
 		if info.Members.TotalMemberCount != 0 && meta.ParticipantsCount != info.Members.TotalMemberCount {
 			meta.ParticipantsCount = info.Members.TotalMemberCount
 			changed = true
@@ -269,8 +276,14 @@ func hasEditTimeLimit(chat *tg.Channel) bool {
 	return chat.DefaultBannedRights.PinMessages || ownPinRestricted
 }
 
+func canDeleteTopicForEveryone(chat *tg.Channel) bool {
+	adminRights, _ := chat.GetAdminRights()
+	return chat.Creator || adminRights.DeleteMessages
+}
+
 func (tc *TelegramClient) overrideChatInfoWithTopic(info *bridgev2.ChatInfo, channelID int64, topic *tg.ForumTopic) {
 	info.Name = ptr.Ptr(topic.Title + " - " + *info.Name)
+	info.Members.PowerLevels.Events[event.BeeperDeleteChat] = *deleteMessagesPowerLevel
 	if topic.Closed {
 		info.Members.PowerLevels.EventsDefault = manageTopicsPowerLevel
 		anonymousAdminMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(channelID))
