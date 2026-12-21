@@ -209,7 +209,6 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 		tc.syncForumTopicsInBackground(ctx, update.ChannelID)
 	}
 	editTimeLimit := hasEditTimeLimit(channel)
-	canDeleteTopic := canDeleteTopicForEveryone(channel)
 	topics, err := tc.main.Store.Topic.GetAll(ctx, update.ChannelID)
 	if err != nil {
 		return err
@@ -226,9 +225,7 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 			ChatInfoChange: &bridgev2.ChatInfoChange{
 				ChatInfo: &bridgev2.ChatInfo{
 					ExtraUpdates: func(ctx context.Context, portal *bridgev2.Portal) bool {
-						meta := portal.Metadata.(*PortalMetadata)
-						changed := meta.SetEditTimeLimit(tc.telegramUserID, editTimeLimit)
-						return meta.SetCanDeleteForEveryone(tc.telegramUserID, canDeleteTopic) || changed
+						return portal.Metadata.(*PortalMetadata).SetEditTimeLimit(tc.telegramUserID, editTimeLimit)
 					},
 				},
 			},
