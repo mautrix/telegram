@@ -30,12 +30,15 @@ import (
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exfmt"
+	"go.mau.fi/util/exmaps"
 	"go.mau.fi/util/exmime"
 	"go.mau.fi/util/ptr"
+	"go.mau.fi/util/random"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/event/cmdschema"
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-telegram/pkg/connector/ids"
@@ -274,6 +277,11 @@ func (tc *TelegramClient) convertToMatrix(
 				"fi.mau.telegram.unexpected_empty_message": true,
 			},
 		})
+	}
+	switch replyMarkup := msg.ReplyMarkup.(type) {
+	case *tg.ReplyInlineMarkup:
+		buttonHashData := tc.addButtons(ctx, cm.Parts[0], replyMarkup)
+		hasher.Write(buttonHashData)
 	}
 	if perMessageProfile != nil {
 		cm.Parts[0].Content.BeeperPerMessageProfile = perMessageProfile
@@ -625,6 +633,104 @@ func prepareMediaForCaption(part *bridgev2.ConvertedMessagePart) {
 			part.Content.Body = ""
 		}
 	}
+}
+
+const commandPressButton = "press"
+const callbackButtonPrefix = "callback_"
+
+func (tc *TelegramClient) addButtons(
+	ctx context.Context,
+	part *bridgev2.ConvertedMessagePart,
+	buttons *tg.ReplyInlineMarkup,
+) (buttonHashData []byte) {
+	emojiIDs := make(exmaps.Set[int64])
+	for _, row := range buttons.Rows {
+		for _, btn := range row.Buttons {
+			if icon, ok := btn.Style.GetIcon(); ok {
+				emojiIDs.Add(icon)
+			}
+		}
+	}
+	customEmojis, err := tc.transferEmojisToMatrix(ctx, emojiIDs.AsList())
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to transfer custom emojis for buttons")
+	}
+	var output []*event.Button
+	for rowIdx, row := range buttons.Rows {
+		for _, btn := range row.Buttons {
+			out := event.Button{
+				ID:    fmt.Sprintf("noresponse_%d_%s", len(output), random.String(8)),
+				Row:   rowIdx + 1,
+				Label: btn.Text,
+			}
+			if btn.Style.BgPrimary {
+				out.Style = event.ButtonStylePrimary
+			} else if btn.Style.BgSuccess {
+				out.Style = event.ButtonStyleSuccess
+			} else if btn.Style.BgDanger {
+				out.Style = event.ButtonStyleDanger
+			}
+			if icon, ok := btn.Style.GetIcon(); ok {
+				if customEmoji, ok := customEmojis[ids.MakeEmojiIDFromDocumentID(icon)]; ok {
+					out.Icon = &event.ButtonIcon{
+						Emoji: customEmoji.Emoji,
+						URL:   customEmoji.EmojiURI,
+						Info: &event.FileInfo{
+							Width:  32,
+							Height: 32,
+						},
+					}
+				}
+			}
+			switch action := btn.Type.(type) {
+			//case *tg.InlineButtonTypeURLAuth:
+			//case *tg.InlineButtonTypeWebView:
+			//case *tg.InlineButtonTypeGame:
+			//case *tg.InlineButtonTypeBuy:
+			//case *tg.InlineButtonTypeSwitchInline:
+			//case *tg.InlineButtonTypeDisabled:
+			//case *tg.InputInlineButtonTypeURLAuth:
+			//case *tg.InputInlineButtonTypeUserProfile:
+			case *tg.InlineButtonTypeURL:
+				out.Action = &event.ButtonAction{
+					Type: event.ButtonActionTypeLink,
+					URL:  action.URL,
+				}
+			case *tg.InlineButtonTypeCallback:
+				// TODO password buttons could probably be supported if invocations could be sent as encrypted to-device events
+				if !action.RequiresPassword {
+					out.ID = fmt.Sprintf("%s%x", callbackButtonPrefix, action.Data)
+					buttonHashData = append(buttonHashData, out.ID...)
+					out.Action = &event.ButtonAction{
+						Type: event.ButtonActionTypeCommand,
+						Command: &cmdschema.EventContent{
+							Command:        commandPressButton,
+							HideInvocation: true,
+						},
+					}
+				}
+			case *tg.InlineButtonTypeUserProfile:
+				out.Action = &event.ButtonAction{
+					Type: event.ButtonActionTypeLink,
+					URL:  tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeUserID(action.UserID)).URI().String(),
+				}
+			case *tg.InlineButtonTypeCopy:
+				out.Action = &event.ButtonAction{
+					Type: event.ButtonActionTypeCopy,
+					Text: action.CopyText,
+				}
+			}
+			buttonHashData = append(buttonHashData, btn.Text...)
+			buttonHashData = append(buttonHashData, out.Style...)
+			if out.Action != nil {
+				buttonHashData = append(buttonHashData, out.Action.URL...)
+				buttonHashData = append(buttonHashData, out.Action.Text...)
+			}
+			output = append(output, &out)
+		}
+	}
+	part.Content.MSC4604Buttons = output
+	return buttonHashData
 }
 
 func addReplyContext(part *bridgev2.ConvertedMessagePart, sourceText, sourceHTML, quoteHTML string) {

@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
@@ -86,6 +87,7 @@ var (
 	_ bridgev2.RoomTopicHandlingNetworkAPI        = (*TelegramClient)(nil)
 	_ bridgev2.MembershipHandlingNetworkAPI       = (*TelegramClient)(nil)
 	_ bridgev2.UserBlockingNetworkAPI             = (*TelegramClient)(nil)
+	_ bridgev2.CommandHandlingNetworkAPI          = (*TelegramClient)(nil)
 )
 
 const telegramMediaUploadThreads = 4
@@ -1822,7 +1824,7 @@ func (tc *TelegramClient) HandleMatrixMembership(ctx context.Context, msg *bridg
 				err = errInvitePrivacyRestricted
 			}
 		case bridgev2.Join, bridgev2.Knock:
-			_, err = tc.client.API().ChannelsJoinChannel(ctx, inputChannel)
+			_, err = tc.client.API().ChannelsJoinChannel(ctx, &tg.ChannelsJoinChannelRequest{Channel: inputChannel})
 			err = tc.humaniseSendError(err)
 		case bridgev2.Leave, bridgev2.RetractKnock, bridgev2.RejectInvite:
 			_, err = tc.client.API().ChannelsLeaveChannel(ctx, inputChannel)
@@ -1899,4 +1901,46 @@ func (tc *TelegramClient) HandleMatrixBlockUser(ctx context.Context, msg *bridge
 		}
 	}
 	return nil
+}
+
+func (tc *TelegramClient) HandleMatrixCommandInvocation(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
+	if msg.ButtonPress == nil || msg.Content.MSC4391BotCommand.Command != commandPressButton ||
+		!strings.HasPrefix(msg.Content.MSC4604ButtonPress.ButtonID, callbackButtonPrefix) {
+		return nil, wrapUnsupportedError(fmt.Errorf("unsupported command invocation"))
+	}
+	data, err := hex.DecodeString(strings.TrimPrefix(msg.Content.MSC4604ButtonPress.ButtonID, callbackButtonPrefix))
+	if err != nil {
+		return nil, wrapUnsupportedError(fmt.Errorf("failed to decode button ID: %w", err))
+	}
+	_, messageID, err := ids.ParseMessageID(msg.ButtonPress.ID)
+	if err != nil {
+		return nil, err
+	}
+	peer, _, err := tc.inputPeerForPortalID(ctx, msg.Portal.ID)
+	if err != nil {
+		return nil, err
+	}
+	return msg.DoAsync(ctx, func(ctx context.Context) (*bridgev2.AsyncMessageResponse, error) {
+		// TODO cache responses and don't re-call if there's a cached response
+		res, err := tc.client.API().MessagesGetBotCallbackAnswer(ctx, &tg.MessagesGetBotCallbackAnswerRequest{
+			Peer:  peer,
+			MsgID: messageID,
+			Data:  data,
+		})
+		if err != nil {
+			return nil, tc.humaniseSendError(err)
+		}
+		if len(res.Message) > 0 {
+			_, noticeErr := tc.main.Bridge.Bot.SendMessage(ctx, msg.Portal.MXID, event.EventMessage, &event.Content{
+				Parsed: &event.MessageEventContent{
+					MsgType: event.MsgNotice,
+					Body:    "Button response: " + res.Message,
+				},
+			}, nil)
+			if noticeErr != nil {
+				zerolog.Ctx(ctx).Err(noticeErr).Msg("Failed to send notice for command invocation")
+			}
+		}
+		return &bridgev2.AsyncMessageResponse{}, nil
+	})
 }
