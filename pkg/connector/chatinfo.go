@@ -271,6 +271,7 @@ func hasEditTimeLimit(chat *tg.Channel) bool {
 
 func (tc *TelegramClient) overrideChatInfoWithTopic(info *bridgev2.ChatInfo, channelID int64, topic *tg.ForumTopic) {
 	info.Name = ptr.Ptr(topic.Title + " - " + *info.Name)
+	info.Members.PowerLevels.Events[event.BeeperDeleteChat] = *deleteMessagesPowerLevel
 	if topic.Closed {
 		info.Members.PowerLevels.EventsDefault = manageTopicsPowerLevel
 		anonymousAdminMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(channelID))
