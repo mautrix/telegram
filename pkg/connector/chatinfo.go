@@ -1141,11 +1141,11 @@ func (tc *TelegramClient) logForbiddenSenderRestrictions(ctx context.Context, lo
 		evt.Int("room_events_default", pl.EventsDefault)
 	}
 	snapshotKey := "full-channel:" + string(portal.ID)
-	if prev, ok := tc.forbiddenSenderChecks.Get(snapshotKey); ok && time.Since(prev) < time.Hour {
+	if until, ok := tc.forbiddenSenderChecks.Get(snapshotKey); ok && time.Now().Before(until) {
 		evt.Bool("full_channel_skipped", true).Msg("Telegram accepted a message from a sender the room doesn't allow")
 		return
 	}
-	tc.forbiddenSenderChecks.Set(snapshotKey, time.Now())
+	tc.forbiddenSenderChecks.Set(snapshotKey, time.Now().Add(time.Hour))
 	fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	fullChat, err := APICallWithUpdates(fetchCtx, tc, func() (*tg.MessagesChatFull, error) {

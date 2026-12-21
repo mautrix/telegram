@@ -1857,6 +1857,7 @@ func (tc *TelegramClient) onPinnedDialogs(ctx context.Context, e tg.Entities, ms
 }
 
 func (tc *TelegramClient) preserveClosedTopicPowerLevels(plo *bridgev2.PowerLevelOverrides) *bridgev2.PowerLevelOverrides {
+	plo.SetEvent(event.BeeperDeleteChat, *deleteMessagesPowerLevel)
 	closedPLO := *plo
 	closedPLO.EventsDefault = nil
 	closedPLO.ExtraUsers = nil
