@@ -533,18 +533,20 @@ func (tc *TelegramClient) syncNormalDialog(
 		}
 	}
 
-	// Generate a read receipt from the last known read message id
-	res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Receipt{
-		EventMeta: simplevent.EventMeta{
-			Type:      bridgev2.RemoteEventReadReceipt,
-			PortalKey: portalKey,
-			Sender:    tc.mySender(),
-		},
-		LastTarget:          ids.MakeMessageID(portalKey, dialog.ReadInboxMaxID),
-		ReadUpToStreamOrder: int64(dialog.ReadInboxMaxID),
-	})
-	if err = resultToError(res); err != nil {
-		return err
+	if forum == nil && dialog.ReadInboxMaxID > 0 {
+		// Generate a read receipt from the last known read message id
+		res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Receipt{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventReadReceipt,
+				PortalKey: portalKey,
+				Sender:    tc.mySender(),
+			},
+			LastTarget:          ids.MakeMessageID(portalKey, dialog.ReadInboxMaxID),
+			ReadUpToStreamOrder: int64(dialog.ReadInboxMaxID),
+		})
+		if err = resultToError(res); err != nil {
+			return err
+		}
 	}
 	if user, ok := dialog.Peer.(*tg.PeerUser); ok && user.UserID != tc.telegramUserID && dialog.ReadOutboxMaxID > 0 {
 		res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Receipt{
@@ -573,6 +575,7 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPee
 	createLimit := tc.main.Config.Sync.TopicCreateLimit
 	req := tg.MessagesGetForumTopicsRequest{Peer: peer}
 	fetched := 0
+	syncedGeneral := false
 	for updateLimit != 0 {
 		req.Limit = 100
 		if updateLimit > 0 {
@@ -607,9 +610,13 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPee
 			}
 			lastTopic = topic
 			if topic.ID == 1 {
+				syncedGeneral = true
+				if err = tc.onOwnReadReceipt(tc.makePortalKeyFromID(ids.PeerTypeChannel, channel.ID, 0), topic.ReadInboxMaxID); err != nil {
+					return err
+				}
 				continue
 			} else if updateLimit == 0 {
-				return nil
+				continue
 			}
 			updateLimit = subtractLimit(updateLimit, 1)
 			allowCreate := createLimit != 0
@@ -657,7 +664,7 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPee
 			}
 		}
 		if lastTopic == nil || fetched >= resp.Count || (!resp.OrderByCreateDate && lastTopic.TopMessage <= minTopMessage) {
-			return nil
+			break
 		}
 		req.OffsetTopic, req.OffsetID, req.OffsetDate = lastTopic.ID, lastTopic.TopMessage, lastTopic.Date
 		if !resp.OrderByCreateDate {
@@ -666,6 +673,42 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPee
 					req.OffsetDate = notEmpty.GetDate()
 				}
 			}
+		}
+	}
+	if !syncedGeneral {
+		if err := tc.syncForumGeneralReadState(ctx, peer, floodWaitOpts...); tgerr.Is(err, "CHANNEL_FORUM_MISSING") {
+			return err
+		} else if err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to sync forum #General read state")
+		}
+	}
+	return nil
+}
+
+func (tc *TelegramClient) syncForumGeneralReadState(ctx context.Context, peer *tg.InputPeerChannel, floodWaitOpts ...tgerr.FloodWaitOption) error {
+	generalKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, peer.ChannelID, 0)
+	if portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, generalKey); err != nil {
+		return err
+	} else if portal == nil {
+		return nil
+	}
+	resp, err := APICallWithUpdates(ctx, tc, func() (resp *tg.MessagesForumTopics, err error) {
+		retry := true
+		for attempts := 0; retry && attempts < 5; attempts++ {
+			resp, err = tc.client.API().MessagesGetForumTopicsByID(ctx, &tg.MessagesGetForumTopicsByIDRequest{
+				Peer:   peer,
+				Topics: []int{1},
+			})
+			retry, err = tgerr.FloodWait(ctx, err, floodWaitOpts...)
+		}
+		return
+	})
+	if err != nil {
+		return err
+	}
+	for _, rawTopic := range resp.GetTopics() {
+		if topic, ok := rawTopic.(*tg.ForumTopic); ok && topic.ID == 1 {
+			return tc.onOwnReadReceipt(generalKey, topic.ReadInboxMaxID)
 		}
 	}
 	return nil

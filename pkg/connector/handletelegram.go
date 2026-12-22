@@ -1109,7 +1109,7 @@ func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.Up
 	case *tg.UpdateReadHistoryInbox:
 		return tc.onOwnReadReceipt(tc.makePortalKeyFromPeer(update.Peer, update.TopMsgID), update.MaxID)
 	case *tg.UpdateReadChannelInbox:
-		return tc.onOwnReadReceipt(tc.makePortalKeyFromID(ids.PeerTypeChannel, update.ChannelID, 0), update.MaxID)
+		return tc.onReadChannelInbox(ctx, update)
 	case *tg.UpdateReadChannelDiscussionInbox:
 		return tc.onReadChannelDiscussionInbox(ctx, update)
 	case *tg.UpdateNotifySettings:
@@ -1446,7 +1446,29 @@ func (tc *TelegramClient) onReadChannelDiscussionInbox(ctx context.Context, upda
 	return tc.onOwnReadReceipt(portalKey, update.ReadMaxID)
 }
 
+func (tc *TelegramClient) onReadChannelInbox(ctx context.Context, update *tg.UpdateReadChannelInbox) error {
+	portalKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, update.ChannelID, 0)
+	portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey)
+	if err != nil {
+		return err
+	} else if portal == nil || portal.MXID == "" {
+		return nil
+	}
+	return tc.queueOwnReadReceipt(portalKey, update.MaxID, !portal.Metadata.(*PortalMetadata).IsForumGeneral)
+}
+
 func (tc *TelegramClient) onOwnReadReceipt(portalKey networkid.PortalKey, maxID int) error {
+	return tc.queueOwnReadReceipt(portalKey, maxID, true)
+}
+
+func (tc *TelegramClient) queueOwnReadReceipt(portalKey networkid.PortalKey, maxID int, allowStreamOrder bool) error {
+	if maxID <= 0 {
+		return nil
+	}
+	var streamOrder int64
+	if allowStreamOrder {
+		streamOrder = int64(maxID)
+	}
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Receipt{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventReadReceipt,
@@ -1457,7 +1479,7 @@ func (tc *TelegramClient) onOwnReadReceipt(portalKey networkid.PortalKey, maxID 
 			},
 		},
 		LastTarget:          ids.MakeMessageID(portalKey, maxID),
-		ReadUpToStreamOrder: int64(maxID),
+		ReadUpToStreamOrder: streamOrder,
 	})
 	return resultToError(res)
 }
@@ -1468,7 +1490,7 @@ func (tc *TelegramClient) syncChannelReadState(ctx context.Context, channelID in
 		return nil
 	} else if portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey); err != nil {
 		return err
-	} else if portal == nil || portal.MXID == "" {
+	} else if portal == nil || portal.MXID == "" || portal.Metadata.(*PortalMetadata).IsForumGeneral {
 		return nil
 	}
 	peer, _, err := tc.inputPeerForPortalID(ctx, portalKey.ID)
