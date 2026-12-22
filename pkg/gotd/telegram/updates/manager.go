@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/go-faster/errors"
 	"go.opentelemetry.io/otel/trace"
@@ -91,7 +93,7 @@ type PtsAccessHashTuple struct {
 	AccessHash int64
 }
 
-func (m *Manager) checkParticipant(ctx context.Context, api API, userID, channelID, hash int64) (isMember bool, err error) {
+func (m *Manager) checkParticipant(ctx context.Context, api API, userID, channelID, hash int64) (isMember bool, floodWait time.Duration, err error) {
 	lg := m.lg.With(zap.Int64("channel_id", channelID))
 	lg.Info("Ensuring user is still in channel")
 	pcp, err := api.ChannelsGetParticipant(ctx, &tg.ChannelsGetParticipantRequest{
@@ -104,10 +106,15 @@ func (m *Manager) checkParticipant(ctx context.Context, api API, userID, channel
 	if err != nil {
 		if tgerr.Is(err, tg.ErrChannelInvalid, tg.ErrChannelPrivate, tg.ErrUserNotParticipant) {
 			lg.Warn("Removing update state for channel after error", zap.Error(err))
+		} else if wait, ok := tgerr.AsFloodWait(err); ok {
+			lg.Warn("Flood wait checking channel membership", zap.Duration("wait", wait))
+			return true, wait + time.Second, nil
+		} else if ctx.Err() != nil {
+			return true, 0, nil
 		} else {
 			lg.Error("channels.getParticipant failed", zap.Error(err))
 			// TODO fatal error?
-			return true, nil
+			return true, 0, nil
 		}
 	} else {
 		switch participant := pcp.Participant.(type) {
@@ -116,21 +123,21 @@ func (m *Manager) checkParticipant(ctx context.Context, api API, userID, channel
 		case *tg.ChannelParticipantBanned:
 			if !participant.Left && !participant.BannedRights.ViewMessages {
 				lg.Debug("Membership confirmed (restricted)", zap.Any("participant", participant))
-				return true, nil
+				return true, 0, nil
 			}
 			lg.Warn("Removing update state for channel as user is left or banned")
 		default:
 			lg.Debug("Membership confirmed", zap.Any("participant", pcp.Participant))
-			return true, nil
+			return true, 0, nil
 		}
 	}
 
 	if err := m.cfg.Storage.SetChannelPts(ctx, userID, channelID, -1); err != nil {
-		return false, fmt.Errorf("failed to clear pts: %w", err)
+		return false, 0, fmt.Errorf("failed to clear pts: %w", err)
 	} else if err = m.cfg.OnNotChannelMember(ctx, channelID); err != nil {
-		return false, fmt.Errorf("OnNotChannelMember callback failed: %w", err)
+		return false, 0, fmt.Errorf("OnNotChannelMember callback failed: %w", err)
 	}
-	return false, nil
+	return false, 0, nil
 }
 
 // Run notifies manager about user authentication on the telegram server.
@@ -170,18 +177,105 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 			hash, found, err := m.cfg.AccessHasher.GetChannelAccessHash(ctx, userID, channelID)
 			if err != nil {
 				return errors.Wrap(err, "get channel access hash")
-			} else if !found {
-				return nil
-			} else if isMember, err := m.checkParticipant(ctx, api, userID, channelID, hash); err != nil {
-				return fmt.Errorf("failed to check if user is participant: %w", err)
-			} else if !isMember {
-				leftChannels = append(leftChannels, channelID)
-				return nil
+			} else if found {
+				channels[channelID] = PtsAccessHashTuple{Pts: pts, AccessHash: hash}
 			}
-			channels[channelID] = PtsAccessHashTuple{Pts: pts, AccessHash: hash}
 			return nil
 		}); err != nil {
 			return err
+		}
+
+		var leftChannelsLock sync.Mutex
+		var serialCheckLock sync.Mutex
+		var floodWaitUntil time.Time
+		var totalFloodWait time.Duration
+		var floodWaited atomic.Bool
+		const maxFloodWait = 10 * time.Second
+		const maxTotalFloodWait = 30 * time.Second
+		checkGroup, checkCtx := errgroup.WithContext(ctx)
+		checkGroup.SetLimit(4)
+		for channelID, tuple := range channels {
+			if checkCtx.Err() != nil {
+				break
+			}
+			checkGroup.Go(func() error {
+				locked := false
+				defer func() {
+					if locked {
+						serialCheckLock.Unlock()
+					}
+				}()
+				if floodWaited.Load() {
+					serialCheckLock.Lock()
+					locked = true
+				}
+				var isMember bool
+				var err error
+				for attempt := 0; attempt < 2; attempt++ {
+					if checkCtx.Err() != nil {
+						return nil
+					}
+					if locked {
+						if d := time.Until(floodWaitUntil); d > 0 {
+							timer := time.NewTimer(d)
+							select {
+							case <-timer.C:
+							case <-checkCtx.Done():
+								timer.Stop()
+								return nil
+							}
+						}
+					}
+					var wait time.Duration
+					isMember, wait, err = m.checkParticipant(checkCtx, api, userID, channelID, tuple.AccessHash)
+					if err != nil || wait == 0 {
+						break
+					}
+					until := time.Now().Add(wait)
+					if !locked {
+						serialCheckLock.Lock()
+						locked = true
+					}
+					if floodWaited.CompareAndSwap(false, true) {
+						lg.Warn("Flood wait checking channel membership, reducing concurrency to 1", zap.Duration("wait", wait))
+					}
+					if wait > maxFloodWait {
+						break
+					}
+					now := time.Now()
+					extra := until.Sub(floodWaitUntil)
+					if floodWaitUntil.IsZero() || now.After(floodWaitUntil) {
+						extra = until.Sub(now)
+					}
+					if extra > 0 {
+						if totalFloodWait+extra > maxTotalFloodWait {
+							break
+						}
+						totalFloodWait += extra
+						floodWaitUntil = until
+					} else if totalFloodWait >= maxTotalFloodWait {
+						break
+					}
+				}
+				if locked {
+					serialCheckLock.Unlock()
+					locked = false
+				}
+				if err != nil {
+					return fmt.Errorf("failed to check if user is participant in channel %d: %w", channelID, err)
+				} else if !isMember {
+					leftChannelsLock.Lock()
+					leftChannels = append(leftChannels, channelID)
+					leftChannelsLock.Unlock()
+				}
+				return nil
+			})
+		}
+		if err := checkGroup.Wait(); err != nil {
+			return err
+		}
+		for _, channelID := range leftChannels {
+			delete(channels, channelID)
 		}
 
 		diffLim := diffLimitUser
