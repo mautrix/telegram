@@ -40,7 +40,7 @@ require (
 	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	gopkg.in/yaml.v3 v3.0.1
-	maunium.net/go/mautrix v0.34.1-0.20261219212146-9bdcebb18931
+	maunium.net/go/mautrix v0.34.1-0.20261222121217-b5c23b17dfae
 	rsc.io/qr v0.2.0
 )
 
