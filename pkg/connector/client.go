@@ -419,11 +419,13 @@ func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
 			return true, nil
 		},
 	}
+	var isForumGeneral bool
 	if len(topics) > 0 {
 		generalResync.GetChatInfoFunc = tc.GetChatInfo
 	} else if portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, generalKey); err != nil {
 		return fmt.Errorf("failed to get #General portal: %w", err)
 	} else if portal != nil && portal.Metadata.(*PortalMetadata).IsForumGeneral {
+		isForumGeneral = true
 		generalResync.GetChatInfoFunc = tc.GetChatInfo
 	}
 	if err = resultToError(tc.main.Bridge.QueueRemoteEvent(tc.userLogin, generalResync)); err != nil {
@@ -432,7 +434,7 @@ func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
 	if err := tc.syncChannelReadState(ctx, channelID); err != nil {
 		log.Err(err).Msg("Failed to sync channel read state after too long")
 	}
-	if len(topics) == 0 || tc.metadata.IsBot {
+	if (len(topics) == 0 && !isForumGeneral) || tc.metadata.IsBot {
 		return nil
 	}
 	peer, _, err := tc.inputPeerForPortalID(ctx, generalKey.ID)
