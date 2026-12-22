@@ -687,10 +687,9 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPee
 
 func (tc *TelegramClient) syncForumGeneralReadState(ctx context.Context, peer *tg.InputPeerChannel, floodWaitOpts ...tgerr.FloodWaitOption) error {
 	generalKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, peer.ChannelID, 0)
-	portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, generalKey)
-	if err != nil {
+	if portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, generalKey); err != nil {
 		return err
-	} else if portal == nil || portal.MXID == "" {
+	} else if portal == nil {
 		return nil
 	}
 	resp, err := APICallWithUpdates(ctx, tc, func() (resp *tg.MessagesForumTopics, err error) {
