@@ -1447,7 +1447,7 @@ func (tc *TelegramClient) onReadChannelDiscussionInbox(ctx context.Context, upda
 }
 
 func (tc *TelegramClient) onOwnReadReceipt(portalKey networkid.PortalKey, maxID int) error {
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Receipt{
+	evt := &simplevent.Receipt{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventReadReceipt,
 			PortalKey: portalKey,
@@ -1458,7 +1458,21 @@ func (tc *TelegramClient) onOwnReadReceipt(portalKey networkid.PortalKey, maxID 
 		},
 		LastTarget:          ids.MakeMessageID(portalKey, maxID),
 		ReadUpToStreamOrder: int64(maxID),
-	})
+	}
+	evt.PreHandleWithResultFunc = func(ctx context.Context, portal *bridgev2.Portal) *bridgev2.EventHandlingResult {
+		target, err := tc.main.Bridge.DB.Message.GetLastPartByID(ctx, tc.loginID, evt.LastTarget)
+		if err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to get read receipt target")
+		} else if target != nil && target.Room.ID != portal.ID {
+			zerolog.Ctx(ctx).Debug().
+				Str("target_portal_id", string(target.Room.ID)).
+				Msg("Ignoring read receipt targeting a message in another portal")
+			res := bridgev2.EventHandlingResultIgnored
+			return &res
+		}
+		return nil
+	}
+	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, evt)
 	return resultToError(res)
 }
 
