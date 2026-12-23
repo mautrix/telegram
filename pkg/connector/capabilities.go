@@ -40,6 +40,7 @@ var generalCaps = &bridgev2.NetworkGeneralCapabilities{
 	NetworkIsImmediateParent: true,
 	Provisioning: bridgev2.ProvisioningCapabilities{
 		ImagePackImport: true,
+		ProfileUpdate:   true,
 		ResolveIdentifier: bridgev2.ResolveIdentifierCapabilities{
 			CreateDM:       true,
 			LookupPhone:    true,
