@@ -950,7 +950,11 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		Int("member_count", len(members)).
 		Msg("Updating power levels after homeserver rejected message")
 	sendErr.Portal.UpdateInfo(ctx, &bridgev2.ChatInfo{
-		Members: &bridgev2.ChatMemberList{MemberMap: members, PowerLevels: powerLevels},
+		Members: &bridgev2.ChatMemberList{
+			MemberMap:                  members,
+			PowerLevels:                powerLevels,
+			ExcludeChangesFromTimeline: true,
+		},
 	}, tc.userLogin, nil, time.Time{})
 	pl, err = tc.main.Bridge.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
 	if err != nil || pl.GetUserLevel(sendErr.Intent.GetMXID()) < max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted)) {
