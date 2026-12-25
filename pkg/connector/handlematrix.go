@@ -193,6 +193,7 @@ func (tc *TelegramClient) pollSponsoredMessage(ctx context.Context, portal *brid
 	meta.SponsoredMessageRandomID = msg.RandomID
 	content := tc.parseBodyAndHTML(ctx, msg.Message, msg.Entities)
 	content.MsgType = event.MsgNotice
+	content.BeeperActionMessage = &event.BeeperActionMessage{Type: "telegram_sponsored"}
 	content.EnsureHasHTML()
 	extra := map[string]any{
 		"external_url": msg.URL,
