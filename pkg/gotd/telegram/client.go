@@ -92,11 +92,12 @@ type Client struct {
 	testDC bool // immutable
 
 	// Connection state. Guarded by connMux.
-	session     *pool.SyncSession
-	cfg         *manager.AtomicConfig
-	conn        clientConn
-	connBackoff atomic.Pointer[backoff.BackOff]
-	connMux     sync.Mutex
+	session          *pool.SyncSession
+	cfg              *manager.AtomicConfig
+	conn             clientConn
+	connBackoff      atomic.Pointer[backoff.BackOff]
+	connBackoffDirty atomic.Bool
+	connMux          sync.Mutex
 
 	authKeyNotFoundSince time.Time
 

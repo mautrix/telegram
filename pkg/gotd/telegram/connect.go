@@ -31,11 +31,8 @@ func (c *Client) runUntilRestart(ctx context.Context) error {
 				// Ignore unauthorized errors.
 				if !auth.IsUnauthorized(err) {
 					c.log.Warn("Got error on self", zap.Error(err))
-				} else {
-					c.resetConnBackoff()
-					if c.onAuthError != nil {
-						c.onAuthError(err)
-					}
+				} else if c.onAuthError != nil {
+					c.onAuthError(err)
 				}
 				if h := c.onSelfError; h != nil {
 					// Help with https://github.com/gotd/td/issues/1458.
@@ -46,7 +43,6 @@ func (c *Client) runUntilRestart(ctx context.Context) error {
 				return nil
 			}
 
-			c.resetConnBackoff()
 			c.log.Info("Got self", zap.String("username", self.Username))
 			if c.onConnected != nil {
 				c.onConnected(self)
@@ -118,6 +114,7 @@ func (c *Client) reconnectUntilClosed(ctx context.Context) error {
 			c.authKeyNotFoundSince = time.Time{}
 		}
 		c.conn = c.createPrimaryConn(nil)
+		c.connBackoffDirty.Store(true)
 		c.connMux.Unlock()
 	})
 }
@@ -133,7 +130,7 @@ func (c *Client) onReady() {
 	c.authKeyNotFoundSince = time.Time{}
 	c.ready.Signal()
 
-	if c.noUpdatesMode {
+	if c.noUpdatesMode && c.connBackoffDirty.CompareAndSwap(true, false) {
 		c.resetConnBackoff()
 	}
 }
