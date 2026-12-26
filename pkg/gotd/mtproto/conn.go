@@ -75,6 +75,7 @@ type Conn struct {
 	sessionID  int64
 
 	serverTimeOffset time.Duration
+	messageIDStale   bool
 
 	// server salts fetched by getSalts.
 	salts salts.Salts
@@ -230,6 +231,7 @@ func (c *Conn) setServerTimeOffset(offset time.Duration) {
 	}
 	c.sessionMux.Lock()
 	c.serverTimeOffset = offset
+	c.messageIDStale = true
 	c.sessionMux.Unlock()
 	if offset > 10*time.Second || offset < -10*time.Second {
 		c.log.Warn("Updated server time offset (high)", zap.Duration("offset", offset))
@@ -242,13 +244,16 @@ func (c *Conn) resyncServerTime(offset time.Duration) {
 	c.reqMux.Lock()
 	defer c.reqMux.Unlock()
 	c.sessionMux.RLock()
-	current := c.serverTimeOffset
+	current, stale := c.serverTimeOffset, c.messageIDStale
 	c.sessionMux.RUnlock()
-	if current != 0 && (offset-current).Abs() <= 10*time.Second {
+	if current != 0 && !stale && (offset-current).Abs() <= 10*time.Second {
 		return
 	}
 	c.setServerTimeOffset(offset)
 	c.messageID.Reset()
+	c.sessionMux.Lock()
+	c.messageIDStale = false
+	c.sessionMux.Unlock()
 	c.updateSalt()
 }
 
