@@ -84,6 +84,8 @@ type Conn struct {
 	sentContentMessages int32
 	reqMux              sync.Mutex
 
+	cancel context.CancelCauseFunc
+
 	// ackSendChan is queue for outgoing message id's that require waiting for
 	// ack from server.
 	ackSendChan  chan int64
@@ -201,16 +203,17 @@ func (c *Conn) Run(ctx context.Context, f func(ctx context.Context) error) error
 		return errors.New("do Run on closed connection")
 	}
 
-	ctx, cancel := context.WithCancelCause(ctx)
+	innerCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(errRunReturned)
+	c.cancel = cancel
 
 	c.log.Info("Run: start")
 	defer c.log.Info("Run: end")
-	if err := c.connect(ctx); err != nil {
+	if err := c.connect(innerCtx); err != nil {
 		return errors.Wrap(err, "start")
 	}
 	// All goroutines are bound to current call.
-	g := tdsync.NewLogGroup(ctx, c.log.Named("group"))
+	g := tdsync.NewLogGroup(innerCtx, c.log.Named("group"))
 	g.Go("handleClose", c.handleClose)
 	g.Go("pingLoop", c.pingLoop)
 	g.Go("ackLoop", c.ackLoop)
@@ -219,6 +222,11 @@ func (c *Conn) Run(ctx context.Context, f func(ctx context.Context) error) error
 	g.Go("readLoop", c.readLoop)
 
 	if err := g.Wait(); err != nil {
+		if ctx.Err() == nil {
+			if cause := context.Cause(innerCtx); cause != nil {
+				return errors.Wrap(cause, "group")
+			}
+		}
 		return errors.Wrap(err, "group")
 	}
 	return nil

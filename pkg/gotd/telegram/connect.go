@@ -114,8 +114,15 @@ func (c *Client) reconnectUntilClosed(ctx context.Context) error {
 			c.authKeyNotFoundSince = time.Time{}
 		}
 		c.conn = c.createPrimaryConn(nil)
+		c.connBackoffDirty.Store(true)
 		c.connMux.Unlock()
 	})
+}
+
+func (c *Client) resetConnBackoff() {
+	if b := c.connBackoff.Load(); b != nil {
+		(*b).Reset()
+	}
 }
 
 func (c *Client) onReady() {
@@ -123,9 +130,8 @@ func (c *Client) onReady() {
 	c.authKeyNotFoundSince = time.Time{}
 	c.ready.Signal()
 
-	if b := c.connBackoff.Load(); b != nil {
-		// Reconnect faster next time.
-		(*b).Reset()
+	if c.noUpdatesMode && c.connBackoffDirty.CompareAndSwap(true, false) {
+		c.resetConnBackoff()
 	}
 }
 

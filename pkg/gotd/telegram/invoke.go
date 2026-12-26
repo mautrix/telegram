@@ -107,5 +107,15 @@ func (c *Client) invokeConn(ctx context.Context, input bin.Encoder, output bin.D
 	conn := c.conn
 	c.connMux.Unlock()
 
-	return conn.Invoke(ctx, input, output)
+	err := conn.Invoke(ctx, input, output)
+	if c.connBackoffDirty.Load() {
+		if _, isRPC := tgerr.As(err); err == nil || isRPC {
+			c.connMux.Lock()
+			if c.conn == conn && c.connBackoffDirty.CompareAndSwap(true, false) {
+				c.resetConnBackoff()
+			}
+			c.connMux.Unlock()
+		}
+	}
+	return err
 }
