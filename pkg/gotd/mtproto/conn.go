@@ -238,6 +238,20 @@ func (c *Conn) setServerTimeOffset(offset time.Duration) {
 	}
 }
 
+func (c *Conn) resyncServerTime(offset time.Duration) {
+	c.reqMux.Lock()
+	defer c.reqMux.Unlock()
+	c.sessionMux.RLock()
+	current := c.serverTimeOffset
+	c.sessionMux.RUnlock()
+	if current != 0 && (offset-current).Abs() <= 10*time.Second {
+		return
+	}
+	c.setServerTimeOffset(offset)
+	c.messageID.Reset()
+	c.updateSalt()
+}
+
 func (c *Conn) hasServerTimeOffset() bool {
 	c.sessionMux.RLock()
 	has := c.serverTimeOffset != 0

@@ -56,10 +56,7 @@ func (c *Conn) handleBadMsg(msgID int64, b *bin.Buffer) error {
 		}
 		var resynced bool
 		if bad.ErrorCode == codeMessageIDTooLow || bad.ErrorCode == codeMessageIDTooHigh {
-			created := proto.MessageID(msgID).Time()
-			c.setServerTimeOffset(created.Sub(now))
-			c.messageID.Reset()
-			c.updateSalt()
+			c.resyncServerTime(proto.MessageID(msgID).Time().Sub(now))
 			resynced = true
 		}
 
