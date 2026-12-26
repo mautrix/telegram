@@ -440,10 +440,12 @@ func (tc *TelegramClient) convertServiceToMatrix(
 		}
 	case *tg.MessageActionGroupCall:
 		var body string
-		if action.Duration == 0 {
+		if duration, ok := action.GetDuration(); !ok {
 			body = "Started a video chat"
+		} else if duration <= 0 {
+			body = "Ended the video chat"
 		} else {
-			body = fmt.Sprintf("Ended the video chat (%s)", exfmt.Duration(time.Duration(action.Duration)*time.Second))
+			body = fmt.Sprintf("Ended the video chat (%s)", exfmt.Duration(time.Duration(duration)*time.Second))
 		}
 		cm = wrapConvertedContent(&event.MessageEventContent{
 			MsgType: event.MsgNotice,
