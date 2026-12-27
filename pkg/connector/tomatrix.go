@@ -1150,7 +1150,9 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 				if a.Voice {
 					defaultFileName = func() string { return "Voice message" }
 					content.MSC3245Voice = &event.MSC3245Voice{}
-				} else {
+				} else if !isVideo {
+					// Round and regular videos also carry an audio attribute,
+					// which must not override the video filename.
 					defaultFileName = func() string { return mediaFileName("AUD") }
 				}
 			case *tg.DocumentAttributeImageSize:
