@@ -72,6 +72,15 @@ func (c *Container) GetLastTelegramMessageID(ctx context.Context, bridgeID netwo
 	return
 }
 
+const hasMessagesWithoutTimestampQuery = `
+	SELECT EXISTS(SELECT 1 FROM message WHERE bridge_id=$1 AND room_id=$2 AND room_receiver=$3 AND timestamp=0)
+`
+
+func (c *Container) HasMessagesWithoutTimestamp(ctx context.Context, bridgeID networkid.BridgeID, portalKey networkid.PortalKey) (exists bool, err error) {
+	err = c.QueryRow(ctx, hasMessagesWithoutTimestampQuery, bridgeID, portalKey.ID, portalKey.Receiver).Scan(&exists)
+	return
+}
+
 func (c *Container) NamespaceMigratedMessages(ctx context.Context, bridgeID networkid.BridgeID, portalKey networkid.PortalKey) (int64, error) {
 	res, err := c.Exec(
 		ctx,

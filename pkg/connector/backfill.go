@@ -155,6 +155,18 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 			aggressiveDedup = true
 		}
 	}
+	if fetchParams.Forward && fetchParams.AnchorMessage != nil && !aggressiveDedup {
+		hasUntimestamped, err := tc.main.Store.HasMessagesWithoutTimestamp(ctx, tc.main.Bridge.ID, fetchParams.Portal.PortalKey)
+		if err != nil {
+			log.Warn().Err(err).Msg("Failed to check for messages without timestamps, using aggressive deduplication")
+			aggressiveDedup = true
+		} else if hasUntimestamped {
+			log.Debug().
+				Str("anchor_message_id", string(fetchParams.AnchorMessage.ID)).
+				Msg("Portal has messages without timestamps, using aggressive deduplication for forward backfill")
+			aggressiveDedup = true
+		}
+	}
 	if !fetchParams.Forward && fetchParams.Cursor != "" {
 		cursorID, err := strconv.Atoi(string(fetchParams.Cursor))
 		if err != nil {
