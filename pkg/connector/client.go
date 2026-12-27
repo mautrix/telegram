@@ -115,6 +115,7 @@ type TelegramClient struct {
 
 	recentMessageRooms *exsync.RingBuffer[networkid.MessageID, networkid.PortalKey]
 	pendingWebPages    *exsync.RingBuffer[networkid.MessageID, *tg.Message]
+	albumMessageIDs    *exsync.RingBuffer[albumKey, []int]
 	chatMigrateSender  *exsync.Map[int64, bridgev2.EventSender]
 
 	telegramFmtParams *telegramfmt.FormatParams
@@ -220,6 +221,7 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 
 		recentMessageRooms:    exsync.NewRingBuffer[networkid.MessageID, networkid.PortalKey](32),
 		pendingWebPages:       exsync.NewRingBuffer[networkid.MessageID, *tg.Message](32),
+		albumMessageIDs:       exsync.NewRingBuffer[albumKey, []int](32),
 		notifyDefaults:        map[uint32]*tg.PeerNotifySettings{},
 		chatMigrateSender:     exsync.NewMap[int64, bridgev2.EventSender](),
 		forbiddenSenderChecks: exsync.NewMap[string, time.Time](),
