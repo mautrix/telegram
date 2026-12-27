@@ -395,17 +395,6 @@ func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
 	if err != nil {
 		return fmt.Errorf("failed to get topics of channel: %w", err)
 	}
-	var oldestLastMessageID int
-	for _, topicID := range append(topics, 0) {
-		msg, err := tc.main.Bridge.DB.Message.GetLastPartAtOrBeforeTime(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, topicID), time.Now())
-		if err != nil {
-			return fmt.Errorf("failed to get last message of topic %d: %w", topicID, err)
-		} else if msg == nil {
-			continue
-		} else if _, msgID, err := ids.ParseMessageID(msg.ID); err == nil && (oldestLastMessageID == 0 || msgID < oldestLastMessageID) {
-			oldestLastMessageID = msgID
-		}
-	}
 	generalKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0)
 	generalResync := &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
@@ -427,6 +416,17 @@ func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
 	} else if portal != nil && portal.Metadata.(*PortalMetadata).IsForumGeneral {
 		isForumGeneral = true
 		generalResync.GetChatInfoFunc = tc.GetChatInfo
+	}
+	var oldestLastMessageID int
+	if (len(topics) > 0 || isForumGeneral) && !tc.metadata.IsBot {
+		for _, topicID := range append(topics, 0) {
+			msgID, err := tc.getLastTelegramMessageID(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, topicID), time.Now())
+			if err != nil {
+				return fmt.Errorf("failed to get last message ID of topic %d: %w", topicID, err)
+			} else if msgID != 0 && (oldestLastMessageID == 0 || msgID < oldestLastMessageID) {
+				oldestLastMessageID = msgID
+			}
+		}
 	}
 	if err = resultToError(tc.main.Bridge.QueueRemoteEvent(tc.userLogin, generalResync)); err != nil {
 		return err

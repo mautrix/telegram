@@ -1182,6 +1182,16 @@ func (tc *TelegramClient) HandleMatrixReactionRemove(ctx context.Context, msg *b
 	return tc.humaniseSendError(err)
 }
 
+func (tc *TelegramClient) resolveReadReceiptMessageID(ctx context.Context, portalKey networkid.PortalKey, msg *database.Message) (int, error) {
+	if _, messageID, err := ids.ParseMessageID(msg.ID); err == nil {
+		return messageID, nil
+	}
+	if ids.IsMigratedMessageID(msg.ID) {
+		return 0, nil
+	}
+	return tc.getLastTelegramMessageID(ctx, portalKey, msg.Timestamp)
+}
+
 func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2.MatrixReadReceipt) error {
 	if msg.Portal.RoomType == database.RoomTypeSpace {
 		return nil
@@ -1246,18 +1256,12 @@ func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *brid
 			return
 		}
 
-		message := msg.ExactMessage
-		if message == nil {
-			message, readMessagesErr = tc.main.Bridge.DB.Message.GetLastPartAtOrBeforeTime(ctx, msg.Portal.PortalKey, time.Now())
-			if readMessagesErr != nil {
-				return
-			} else if message == nil {
-				zerolog.Ctx(ctx).Warn().Msg("no message found to read")
-				return
-			}
-		}
 		var maxID int
-		maxID, readMessagesErr = tc.getLastTelegramMessageID(ctx, message)
+		if msg.ExactMessage != nil {
+			maxID, readMessagesErr = tc.resolveReadReceiptMessageID(ctx, msg.Portal.PortalKey, msg.ExactMessage)
+		} else {
+			maxID, readMessagesErr = tc.getLastTelegramMessageID(ctx, msg.Portal.PortalKey, time.Now())
+		}
 		if readMessagesErr != nil || maxID == 0 {
 			return
 		}

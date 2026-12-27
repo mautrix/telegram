@@ -357,7 +357,7 @@ func (tc *TelegramClient) backfillPushedMessage(ctx context.Context, portalKey n
 		if latestMessage == nil {
 			return true, nil
 		}
-		latestMessageID, err := tc.getLastTelegramMessageID(ctx, latestMessage)
+		latestMessageID, err := tc.getLastTelegramMessageID(ctx, latestMessage.Room, latestMessage.Timestamp)
 		return err == nil && msgID > latestMessageID, err
 	}
 	latestMessage, err := tc.main.Bridge.DB.Message.GetLastPartAtOrBeforeTime(ctx, portalKey, time.Now().Add(10*time.Second))

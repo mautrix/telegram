@@ -111,8 +111,12 @@ func MakePaginationCursorID(messageID int) networkid.PaginationCursor {
 	return networkid.PaginationCursor(strconv.Itoa(messageID))
 }
 
+func IsMigratedMessageID(networkID networkid.MessageID) bool {
+	return strings.HasPrefix(string(networkID), "migrated:")
+}
+
 func ParseMessageID(networkID networkid.MessageID) (channelID int64, messageID int, err error) {
-	if strings.HasPrefix(string(networkID), "migrated:") {
+	if IsMigratedMessageID(networkID) {
 		return 0, 0, fmt.Errorf("message ID is migrated from pre-supergroup chat")
 	} else if strings.HasPrefix(string(networkID), "call:") {
 		return 0, 0, fmt.Errorf("message ID is a call log message")

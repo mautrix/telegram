@@ -502,7 +502,7 @@ func (tc *TelegramClient) syncNormalDialog(
 			if latestMessage == nil {
 				return true, nil
 			}
-			latestMessageID, err := tc.getLastTelegramMessageID(ctx, latestMessage)
+			latestMessageID, err := tc.getLastTelegramMessageID(ctx, latestMessage.Room, latestMessage.Timestamp)
 			if err != nil {
 				return false, err
 			} else if latestMessageID == 0 {
@@ -652,8 +652,11 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPee
 					if latestMessage == nil {
 						return true, nil
 					}
-					_, latestMessageID, err := ids.ParseMessageID(latestMessage.ID)
-					return err != nil || topic.TopMessage > latestMessageID, nil
+					latestMessageID, err := tc.getLastTelegramMessageID(ctx, latestMessage.Room, latestMessage.Timestamp)
+					if err != nil {
+						return false, err
+					}
+					return latestMessageID == 0 || topic.TopMessage > latestMessageID, nil
 				},
 			})
 			if err = resultToError(res); err != nil {
