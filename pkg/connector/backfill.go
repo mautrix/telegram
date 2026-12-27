@@ -145,14 +145,22 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 	aggressiveDedup := false
 	if fetchParams.AnchorMessage != nil {
 		if fetchParams.Forward {
-			_, minID, err = ids.ParseMessageID(fetchParams.AnchorMessage.ID)
+			minID, err = tc.getLastTelegramMessageID(ctx, fetchParams.Portal.PortalKey, fetchParams.AnchorMessage.Timestamp)
+			if err != nil {
+				return nil, fmt.Errorf("failed to get latest telegram message ID: %w", err)
+			} else if minID == 0 {
+				log.Warn().
+					Str("anchor_message_id", string(fetchParams.AnchorMessage.ID)).
+					Msg("No valid Telegram message ID found for forward backfill anchor, using aggressive deduplication")
+				aggressiveDedup = true
+			}
 		} else {
 			_, offsetID, err = ids.ParseMessageID(fetchParams.AnchorMessage.ID)
-		}
-		if err != nil {
-			// This can happen if the oldest message is something like a call log
-			log.Warn().Err(err).Msg("Failed to parse anchor message ID")
-			aggressiveDedup = true
+			if err != nil {
+				// This can happen if the oldest message is something like a call log
+				log.Warn().Err(err).Msg("Failed to parse anchor message ID")
+				aggressiveDedup = true
+			}
 		}
 	}
 	if !fetchParams.Forward && fetchParams.Cursor != "" {
@@ -400,16 +408,17 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 	}, nil
 }
 
-func (tc *TelegramClient) getLastTelegramMessageID(ctx context.Context, msg *database.Message) (int, error) {
-	if _, messageID, err := ids.ParseMessageID(msg.ID); err == nil {
-		return messageID, nil
-	}
-	lastID, err := tc.main.Store.GetLastTelegramMessageID(ctx, tc.main.Bridge.ID, msg.Room, msg.Timestamp)
+func (tc *TelegramClient) getLastTelegramMessageID(ctx context.Context, portalKey networkid.PortalKey, maxTS time.Time) (int, error) {
+	lastID, err := tc.main.Store.GetLastTelegramMessageID(ctx, tc.main.Bridge.ID, portalKey, maxTS)
 	if err != nil || lastID == "" {
 		return 0, err
 	}
 	_, messageID, err := ids.ParseMessageID(lastID)
-	return messageID, err
+	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Str("message_id", string(lastID)).Msg("Failed to parse stored Telegram message ID")
+		return 0, nil
+	}
+	return messageID, nil
 }
 
 func (tc *TelegramClient) GetBackfillMaxBatchCount(ctx context.Context, portal *bridgev2.Portal, task *database.BackfillTask) int {
