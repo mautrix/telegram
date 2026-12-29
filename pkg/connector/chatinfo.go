@@ -712,10 +712,9 @@ func (tc *TelegramClient) getChannelAccessHash(ctx context.Context, id int64) (i
 }
 
 func (tc *TelegramClient) fetchJoinedCommunities(ctx context.Context) (bool, error) {
-	requestedAt := time.Now()
 	tc.joinedCommunitiesLock.Lock()
 	defer tc.joinedCommunitiesLock.Unlock()
-	if tc.lastJoinedCommunitiesFetch.After(requestedAt) {
+	if time.Since(tc.lastJoinedCommunitiesFetch) < time.Minute {
 		return true, nil
 	} else if time.Now().Before(tc.joinedCommunitiesRetryAt) {
 		return false, nil
