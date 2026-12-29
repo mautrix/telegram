@@ -951,7 +951,7 @@ func (tc *TelegramClient) updateChannel(ctx context.Context, channel *tg.Channel
 }
 
 func (tc *TelegramClient) saveCommunityAccessHash(ctx context.Context, community *tg.Community) error {
-	if accessHash, ok := community.GetAccessHash(); ok && !community.Min {
+	if accessHash, ok := community.GetAccessHash(); ok && accessHash != 0 && !community.Min {
 		return tc.ScopedStore.SetAccessHash(ctx, ids.PeerTypeChannel, community.ID, accessHash)
 	}
 	return nil
@@ -1075,10 +1075,6 @@ func (tc *TelegramClient) onEntities(ctx context.Context, users []tg.UserClass, 
 	}
 	for _, community := range tg.ChatClassArray(chats).CommunityToMap() {
 		zerolog.Ctx(ctx).Trace().Stringer("community", community).Msg("Raw community info in update")
-		if community.GetLeft() {
-			tc.selfLeaveChat(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, community.ID, 0), fmt.Errorf("left flag in entity update"))
-			ctx = context.WithoutCancel(ctx)
-		}
 		if err := tc.saveCommunityAccessHash(ctx, community); err != nil {
 			return err
 		}
