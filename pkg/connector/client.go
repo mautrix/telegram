@@ -140,6 +140,11 @@ type TelegramClient struct {
 	notifyDefaults        map[uint32]*tg.PeerNotifySettings
 	notifyDefaultsRetryAt time.Time
 
+	joinedCommunitiesLock      sync.Mutex
+	lastJoinedCommunitiesFetch time.Time
+	joinedCommunitiesRetryAt   time.Time
+	missingCommunities         *exsync.Map[int64, time.Time]
+
 	forbiddenSenderChecks *exsync.Map[string, time.Time]
 
 	takeoutLock        sync.Mutex
@@ -223,6 +228,7 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		notifyDefaults:        map[uint32]*tg.PeerNotifySettings{},
 		chatMigrateSender:     exsync.NewMap[int64, bridgev2.EventSender](),
 		forbiddenSenderChecks: exsync.NewMap[string, time.Time](),
+		missingCommunities:    exsync.NewMap[int64, time.Time](),
 
 		clientInitialized: exsync.NewEvent(),
 		clientDone:        exsync.NewEvent(),

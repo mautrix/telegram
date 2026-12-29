@@ -51,8 +51,13 @@ func handleUserUpdates[U hasUserUpdates](ctx context.Context, t *TelegramClient,
 
 func handleChatUpdates[U hasChatUpdates](ctx context.Context, t *TelegramClient, resp hasChatUpdates) error {
 	for _, c := range resp.GetChats() {
-		if channel, ok := c.(*tg.Channel); ok {
-			if _, err := t.updateChannel(ctx, channel); err != nil {
+		switch chat := c.(type) {
+		case *tg.Channel:
+			if _, err := t.updateChannel(ctx, chat); err != nil {
+				return err
+			}
+		case *tg.Community, *tg.CommunityForbidden:
+			if err := t.saveCommunityAccessHash(ctx, chat); err != nil {
 				return err
 			}
 		}

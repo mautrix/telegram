@@ -53,7 +53,7 @@ func (s *internalState) saveChannelHashes(ctx context.Context, chats []tg.ChatCl
 			if c.Min {
 				continue
 			}
-			if hash, ok := c.GetAccessHash(); ok && !s.savedCommunities.Has(c.ID) {
+			if hash, ok := c.GetAccessHash(); ok && hash != 0 && !s.savedCommunities.Has(c.ID) {
 				if err := s.hasher.SetChannelAccessHash(ctx, s.selfID, c.ID, hash); err != nil {
 					s.log.Error("SetChannelAccessHash error", zap.Error(err))
 				} else {
@@ -61,7 +61,7 @@ func (s *internalState) saveChannelHashes(ctx context.Context, chats []tg.ChatCl
 				}
 			}
 		case *tg.CommunityForbidden:
-			if hash, ok := c.GetAccessHash(); ok && !s.savedCommunities.Has(c.ID) {
+			if hash, ok := c.GetAccessHash(); ok && hash != 0 && !s.savedCommunities.Has(c.ID) {
 				if err := s.hasher.SetChannelAccessHash(ctx, s.selfID, c.ID, hash); err != nil {
 					s.log.Error("SetChannelAccessHash error", zap.Error(err))
 				} else {

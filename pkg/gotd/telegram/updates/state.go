@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/go-faster/errors"
-	"go.mau.fi/util/exmaps"
 	"go.mau.fi/util/exsync"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
@@ -52,7 +51,7 @@ type internalState struct {
 	channels             map[int64]*channelState
 	channelsLock         sync.Mutex
 	recentlyLeftChannels *exsync.Set[int64]
-	savedCommunities     exmaps.Set[int64]
+	savedCommunities     *exsync.Set[int64]
 
 	// Immutable fields.
 	client        API
@@ -99,7 +98,7 @@ func newState(ctx context.Context, cfg stateConfig) *internalState {
 
 		channels:             make(map[int64]*channelState),
 		recentlyLeftChannels: exsync.NewSetWithItems(cfg.LeftChannels),
-		savedCommunities:     make(exmaps.Set[int64]),
+		savedCommunities:     exsync.NewSet[int64](),
 
 		client:        cfg.RawClient,
 		log:           cfg.Logger,
@@ -493,9 +492,13 @@ func (s *internalState) createAndRunChannelState(ctx context.Context, channelID,
 		RawClient:        s.client,
 		Handler:          s.handler,
 		OnChannelTooLong: s.onTooLong,
-		OnEntities:       s.onEntities,
-		Logger:           s.log.Named("channel").With(zap.Int64("channel_id", channelID)),
-		Tracer:           s.tracer,
+		OnEntities: func(ctx context.Context, users []tg.UserClass, chats []tg.ChatClass) error {
+			s.saveUserHashes(ctx, users)
+			s.saveChannelHashes(ctx, chats)
+			return s.onEntities(ctx, users, chats)
+		},
+		Logger: s.log.Named("channel").With(zap.Int64("channel_id", channelID)),
+		Tracer: s.tracer,
 	})
 	s.channelsLock.Lock()
 	s.channels[channelID] = state

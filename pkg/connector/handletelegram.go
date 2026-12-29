@@ -950,6 +950,32 @@ func (tc *TelegramClient) updateChannel(ctx context.Context, channel *tg.Channel
 	return userInfo, nil
 }
 
+func (tc *TelegramClient) saveCommunityAccessHash(ctx context.Context, chat tg.ChatClass) error {
+	var id, accessHash int64
+	var ok bool
+	switch c := chat.(type) {
+	case *tg.Community:
+		if c.Min {
+			return nil
+		}
+		id = c.ID
+		accessHash, ok = c.GetAccessHash()
+	case *tg.CommunityForbidden:
+		id = c.ID
+		accessHash, ok = c.GetAccessHash()
+	default:
+		return nil
+	}
+	if !ok || accessHash == 0 {
+		return nil
+	}
+	if err := tc.ScopedStore.SetAccessHash(ctx, ids.PeerTypeChannel, id, accessHash); err != nil {
+		return err
+	}
+	tc.missingCommunities.Delete(id)
+	return nil
+}
+
 const updateHandlerStuck status.BridgeStateErrorCode = "tg-update-handler-stuck"
 const getDifferenceStuck status.BridgeStateErrorCode = "tg-get-difference-stuck"
 
@@ -985,6 +1011,11 @@ func (tc *TelegramClient) onEntitiesWrapper(ctx context.Context, users []tg.User
 
 func (tc *TelegramClient) dispatchUpdates(ctx context.Context, updates tg.UpdatesClass) error {
 	if u, ok := updates.(*tg.Updates); ok {
+		for _, c := range u.Chats {
+			if err := tc.saveCommunityAccessHash(ctx, c); err != nil {
+				zerolog.Ctx(ctx).Err(err).Msg("Failed to save community access hash in updates")
+			}
+		}
 		if err := tc.onEntitiesWrapper(ctx, u.Users, u.Chats); err != nil {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to handle entities in updates")
 		}
