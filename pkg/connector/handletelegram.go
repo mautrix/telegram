@@ -950,6 +950,13 @@ func (tc *TelegramClient) updateChannel(ctx context.Context, channel *tg.Channel
 	return userInfo, nil
 }
 
+func (tc *TelegramClient) saveCommunityAccessHash(ctx context.Context, community *tg.Community) error {
+	if accessHash, ok := community.GetAccessHash(); ok && !community.Min {
+		return tc.ScopedStore.SetAccessHash(ctx, ids.PeerTypeChannel, community.ID, accessHash)
+	}
+	return nil
+}
+
 const updateHandlerStuck status.BridgeStateErrorCode = "tg-update-handler-stuck"
 const getDifferenceStuck status.BridgeStateErrorCode = "tg-get-difference-stuck"
 
@@ -1063,6 +1070,16 @@ func (tc *TelegramClient) onEntities(ctx context.Context, users []tg.UserClass, 
 			ctx = context.WithoutCancel(ctx)
 		}
 		if _, err := tc.updateChannel(ctx, channel); err != nil {
+			return err
+		}
+	}
+	for _, community := range tg.ChatClassArray(chats).CommunityToMap() {
+		zerolog.Ctx(ctx).Trace().Stringer("community", community).Msg("Raw community info in update")
+		if community.GetLeft() {
+			tc.selfLeaveChat(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, community.ID, 0), fmt.Errorf("left flag in entity update"))
+			ctx = context.WithoutCancel(ctx)
+		}
+		if err := tc.saveCommunityAccessHash(ctx, community); err != nil {
 			return err
 		}
 	}
