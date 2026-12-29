@@ -699,25 +699,26 @@ func (tc *TelegramClient) getChannelAccessHash(ctx context.Context, id int64) (i
 	if prev, ok := tc.missingCommunities.Get(id); ok && time.Since(prev) < 10*time.Minute {
 		return accessHash, err
 	}
-	fetched, fetchErr := tc.fetchJoinedCommunities(ctx)
+	requestedAt := time.Now()
+	fetchedAt, fetchErr := tc.fetchJoinedCommunities(ctx)
 	if fetchErr != nil {
 		zerolog.Ctx(ctx).Warn().Err(fetchErr).Int64("community_id", id).Msg("Failed to fetch joined communities for missing access hash")
 		return accessHash, err
 	}
 	accessHash, err = tc.ScopedStore.GetAccessHash(ctx, ids.PeerTypeChannel, id)
-	if fetched && (errors.Is(err, store.ErrNoAccessHash) || (err == nil && accessHash == 0)) {
+	if fetchedAt.After(requestedAt) && (errors.Is(err, store.ErrNoAccessHash) || (err == nil && accessHash == 0)) {
 		tc.missingCommunities.Set(id, time.Now())
 	}
 	return accessHash, err
 }
 
-func (tc *TelegramClient) fetchJoinedCommunities(ctx context.Context) (bool, error) {
+func (tc *TelegramClient) fetchJoinedCommunities(ctx context.Context) (time.Time, error) {
 	tc.joinedCommunitiesLock.Lock()
 	defer tc.joinedCommunitiesLock.Unlock()
 	if time.Since(tc.lastJoinedCommunitiesFetch) < time.Minute {
-		return true, nil
+		return tc.lastJoinedCommunitiesFetch, nil
 	} else if time.Now().Before(tc.joinedCommunitiesRetryAt) {
-		return false, nil
+		return time.Time{}, nil
 	}
 	_, err := APICallWithOnlyChatUpdates(ctx, tc, func() (tg.MessagesChatsClass, error) {
 		return tc.client.API().CommunitiesGetJoinedCommunities(ctx)
@@ -727,10 +728,10 @@ func (tc *TelegramClient) fetchJoinedCommunities(ctx context.Context) (bool, err
 			wait, _ := tgerr.AsFloodWait(err)
 			tc.joinedCommunitiesRetryAt = time.Now().Add(max(wait, time.Minute))
 		}
-		return false, err
+		return time.Time{}, err
 	}
 	tc.lastJoinedCommunitiesFetch = time.Now()
-	return true, nil
+	return tc.lastJoinedCommunitiesFetch, nil
 }
 
 func (tc *TelegramClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (info *bridgev2.ChatInfo, err error) {
