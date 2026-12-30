@@ -193,7 +193,7 @@ func (tc *TelegramClient) convertToMatrix(
 	var perMessageProfile *event.BeeperPerMessageProfile
 	if peerType, _, _, err := ids.ParsePortalID(portal.ID); err != nil {
 		return nil, fmt.Errorf("failed to parse portal ID: %w", err)
-	} else if (peerType == ids.PeerTypeChannel && !portal.Metadata.(*PortalMetadata).IsSuperGroup) || hasGuestchatViaFrom(msg) {
+	} else if (peerType == ids.PeerTypeChannel && !portal.Metadata.(*PortalMetadata).IsSuperGroup && (msg.PeerID == nil || msg.PeerID.TypeID() == tg.PeerChannelTypeID)) || hasGuestchatViaFrom(msg) {
 		var sender *networkid.UserID
 		if msg.Out {
 			sender = &tc.userID
@@ -540,8 +540,19 @@ func (tc *TelegramClient) finalizeConvertedMessage(
 		case *tg.MessageReplyHeader:
 			if (replyTo.ReplyToTopID != 0 || !replyTo.ForumTopic) && replyTo.ReplyToTopID != replyTo.ReplyToMsgID {
 				cm.ReplyTo = &networkid.MessageOptionalPartID{}
+				msgChat, isMigratedMsg := msg.GetPeerID().(*tg.PeerChat)
+				if isMigratedMsg {
+					portalPeerType, _, _, err := ids.ParsePortalID(portal.ID)
+					isMigratedMsg = err == nil && portalPeerType == ids.PeerTypeChannel
+				}
 				if peerID, present := replyTo.GetReplyToPeerID(); present {
-					cm.ReplyTo.MessageID = ids.MakeMessageID(peerID, replyTo.ReplyToMsgID)
+					if replyChat, ok := peerID.(*tg.PeerChat); ok && isMigratedMsg && replyChat.ChatID == msgChat.ChatID {
+						cm.ReplyTo.MessageID = ids.MakeMigratedMessageID(replyTo.ReplyToMsgID, tc.telegramUserID)
+					} else {
+						cm.ReplyTo.MessageID = ids.MakeMessageID(peerID, replyTo.ReplyToMsgID)
+					}
+				} else if isMigratedMsg {
+					cm.ReplyTo.MessageID = ids.MakeMigratedMessageID(replyTo.ReplyToMsgID, tc.telegramUserID)
 				} else {
 					cm.ReplyTo.MessageID = ids.MakeMessageID(portal.PortalKey, replyTo.ReplyToMsgID)
 				}
@@ -910,7 +921,7 @@ func (tc *TelegramClient) webpageToBeeperLinkPreview(ctx context.Context, portal
 		var fileInfo *event.FileInfo
 		transferer := media.NewTransferer(tc.client.API()).WithRoomID(portal.MXID).WithPhoto(photo)
 		if tc.main.useDirectMedia {
-			preview.ImageURL, fileInfo, err = transferer.DirectDownloadURL(ctx, tc.telegramUserID, portal, msg.ID, true, 0)
+			preview.ImageURL, fileInfo, err = transferer.DirectDownloadURL(ctx, tc.telegramUserID, portal, msg.PeerID, msg.ID, true, 0)
 		} else {
 			preview.ImageURL, preview.ImageEncryption, fileInfo, err = transferer.Transfer(ctx, tc.main.Store, intent)
 		}
@@ -1057,7 +1068,7 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 				WithRoomID(portal.MXID).
 				WithPhoto(photo)
 			if tc.main.useDirectMedia {
-				thumbnailURL, thumbnailInfo, err = thumbnailTransferer.DirectDownloadURL(ctx, tc.telegramUserID, portal, msgID, true, photo.ID)
+				thumbnailURL, thumbnailInfo, err = thumbnailTransferer.DirectDownloadURL(ctx, tc.telegramUserID, portal, msg.PeerID, msgID, true, photo.ID)
 				if err != nil {
 					log.Err(err).Msg("Failed to create direct download URL for thumbnail")
 				}
@@ -1192,7 +1203,7 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 				WithPhoto(msgMedia.VideoCover.(*tg.Photo))
 		}
 		if tc.main.useDirectMedia && thumbnailTransferer != nil {
-			thumbnailURL, thumbnailInfo, err = thumbnailTransferer.DirectDownloadURL(ctx, tc.telegramUserID, portal, msgID, true, document.ID)
+			thumbnailURL, thumbnailInfo, err = thumbnailTransferer.DirectDownloadURL(ctx, tc.telegramUserID, portal, msg.PeerID, msgID, true, document.ID)
 			if err != nil {
 				log.Err(err).Msg("Failed to create direct download URL for thumbnail")
 			}
@@ -1223,7 +1234,7 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 
 	var err error
 	if tc.main.useDirectMedia {
-		content.URL, content.Info, err = mediaTransferer.DirectDownloadURL(ctx, tc.telegramUserID, portal, msgID, false, telegramMediaID)
+		content.URL, content.Info, err = mediaTransferer.DirectDownloadURL(ctx, tc.telegramUserID, portal, msg.PeerID, msgID, false, telegramMediaID)
 		if err != nil {
 			log.Err(err).Msg("Failed to create direct download URL for media")
 		}
@@ -1233,9 +1244,9 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 		if err != nil {
 			if tgerr.Is(err, tg.ErrFileReferenceExpired) && allowRefetch {
 				log.Warn().Err(err).Msg("Failed to transfer media, trying to refetch from message")
-				peerType, peerID, _, err := ids.ParsePortalID(portal.ID)
+				peerType, peerID, err := ids.ParseMessagePeer(msg.PeerID, portal.ID)
 				if err != nil {
-					log.Err(err).Msg("Failed to parse portal ID to refetch media")
+					log.Err(err).Msg("Failed to parse message peer to refetch media")
 				} else if msgMedia, err = tc.refetchMedia(ctx, peerType, peerID, msgID); err != nil {
 					log.Err(err).Msg("Failed to refetch media after file reference expired error")
 				} else {

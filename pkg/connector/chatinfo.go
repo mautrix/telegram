@@ -579,6 +579,14 @@ func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portalID network
 			}
 		}
 	case *tg.ChannelFull:
+		migratedFromChatID, _ := typedFullChat.GetMigratedFromChatID()
+		migratedFromMaxID, _ := typedFullChat.GetMigratedFromMaxID()
+		availableMinID, _ := typedFullChat.GetAvailableMinID()
+		tc.migratedFrom.Set(typedFullChat.ID, migratedFromInfo{
+			chatID:         migratedFromChatID,
+			maxID:          migratedFromMaxID,
+			availableMinID: availableMinID,
+		})
 		mfm.ParticipantsHidden = !typedFullChat.CanViewParticipants || typedFullChat.ParticipantsHidden
 		if linkedChatID, ok := typedFullChat.GetLinkedChatID(); ok && !mfm.IsBroadcast && info.Members.PowerLevels != nil {
 			linkedChannelMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(linkedChatID))

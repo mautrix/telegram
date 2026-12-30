@@ -107,8 +107,69 @@ func MakeMessageID(rawChatID any, messageID int) networkid.MessageID {
 	return networkid.MessageID(fmt.Sprintf("%d", messageID))
 }
 
+func MakeMigratedMessageID(messageID int, userID int64) networkid.MessageID {
+	return networkid.MessageID(fmt.Sprintf("migrated:%d:%d", messageID, userID))
+}
+
+func ParseMigratedMessageID(networkID networkid.MessageID) (int, int64, bool) {
+	rest, ok := strings.CutPrefix(string(networkID), "migrated:")
+	if !ok {
+		return 0, 0, false
+	}
+	msgIDStr, suffixStr, _ := strings.Cut(rest, ":")
+	msgID, err := strconv.Atoi(msgIDStr)
+	if err != nil || msgID <= 0 {
+		return 0, 0, false
+	}
+	suffix, _ := strconv.ParseInt(suffixStr, 10, 64)
+	return msgID, suffix, true
+}
+
 func MakePaginationCursorID(messageID int) networkid.PaginationCursor {
 	return networkid.PaginationCursor(strconv.Itoa(messageID))
+}
+
+func MakeMigratedPaginationCursorID(messageID int, userID int64) networkid.PaginationCursor {
+	return networkid.PaginationCursor(fmt.Sprintf("migrated:%d:%d", messageID, userID))
+}
+
+func ParsePaginationCursor(cursor networkid.PaginationCursor) (messageID int, migratedUserID int64, migrated bool, err error) {
+	raw := string(cursor)
+	if rest, ok := strings.CutPrefix(raw, "migrated:"); ok {
+		migrated = true
+		msgStr, userStr, hasSep := strings.Cut(rest, ":")
+		if hasSep {
+			migratedUserID, err = strconv.ParseInt(userStr, 10, 64)
+			if err != nil || migratedUserID <= 0 {
+				return 0, 0, true, fmt.Errorf("invalid migrated cursor user ID %q", userStr)
+			}
+			raw = msgStr
+		} else {
+			raw = rest
+		}
+	}
+	messageID, err = strconv.Atoi(raw)
+	if err == nil && messageID < 0 {
+		err = fmt.Errorf("negative pagination cursor %d", messageID)
+	}
+	return messageID, migratedUserID, migrated, err
+}
+
+func ParseMessagePeer(peer tg.PeerClass, portalID networkid.PortalID) (PeerType, int64, error) {
+	if peer == nil {
+		pt, id, _, err := ParsePortalID(portalID)
+		return pt, id, err
+	}
+	switch typedPeer := peer.(type) {
+	case *tg.PeerUser:
+		return PeerTypeUser, typedPeer.UserID, nil
+	case *tg.PeerChat:
+		return PeerTypeChat, typedPeer.ChatID, nil
+	case *tg.PeerChannel:
+		return PeerTypeChannel, typedPeer.ChannelID, nil
+	default:
+		return "", 0, fmt.Errorf("unknown peer type %T", peer)
+	}
 }
 
 func ParseMessageID(networkID networkid.MessageID) (channelID int64, messageID int, err error) {
