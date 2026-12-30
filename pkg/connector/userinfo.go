@@ -68,34 +68,48 @@ func (tc *TelegramClient) getChatPeerForInputFromMessage(ctx context.Context, id
 	}
 }
 
+func getBaseMessageFromContext(ctx context.Context) baseTGMessage {
+	switch evt := bridgev2.GetRemoteEventFromContext(ctx).(type) {
+	case *simplevent.Message[*tg.Message]:
+		if evt != nil && evt.Data != nil {
+			return evt.Data
+		}
+	case *simplevent.Message[*tg.MessageService]:
+		if evt != nil && evt.Data != nil {
+			return evt.Data
+		}
+	}
+	return nil
+}
+
 func (tc *TelegramClient) getInputUserFromContext(ctx context.Context, id int64) (*tg.InputUserFromMessage, error) {
-	msg, ok := bridgev2.GetRemoteEventFromContext(ctx).(*simplevent.Message[*tg.Message])
-	if !ok {
+	msg := getBaseMessageFromContext(ctx)
+	if msg == nil {
 		return nil, nil
 	}
-	inputPeer, err := tc.getChatPeerForInputFromMessage(ctx, id, msg.Data.PeerID)
+	inputPeer, err := tc.getChatPeerForInputFromMessage(ctx, id, msg.GetPeerID())
 	if err != nil || inputPeer == nil {
 		return nil, err
 	}
 	return &tg.InputUserFromMessage{
 		Peer:   inputPeer,
-		MsgID:  msg.Data.ID,
+		MsgID:  msg.GetID(),
 		UserID: id,
 	}, nil
 }
 
 func (tc *TelegramClient) getInputChannelFromContext(ctx context.Context, id int64) (*tg.InputChannelFromMessage, error) {
-	msg, ok := bridgev2.GetRemoteEventFromContext(ctx).(*simplevent.Message[*tg.Message])
-	if !ok {
+	msg := getBaseMessageFromContext(ctx)
+	if msg == nil {
 		return nil, nil
 	}
-	inputPeer, err := tc.getChatPeerForInputFromMessage(ctx, id, msg.Data.PeerID)
+	inputPeer, err := tc.getChatPeerForInputFromMessage(ctx, id, msg.GetPeerID())
 	if err != nil || inputPeer == nil {
 		return nil, err
 	}
 	return &tg.InputChannelFromMessage{
 		Peer:      inputPeer,
-		MsgID:     msg.Data.ID,
+		MsgID:     msg.GetID(),
 		ChannelID: id,
 	}, nil
 }
