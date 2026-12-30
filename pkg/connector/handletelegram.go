@@ -798,6 +798,9 @@ func (tc *TelegramClient) getEventSender(msg baseTGMessage, isBroadcastChannel b
 	}
 	if !ok {
 		peer = msg.GetPeerID()
+		if peer.TypeID() == tg.PeerChatTypeID {
+			return bridgev2.EventSender{}
+		}
 	}
 	return tc.getPeerSender(peer)
 }

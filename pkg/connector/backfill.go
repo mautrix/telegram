@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
@@ -40,6 +39,93 @@ var (
 	_ bridgev2.BackfillingNetworkAPI           = (*TelegramClient)(nil)
 	_ bridgev2.BackfillingNetworkAPIWithLimits = (*TelegramClient)(nil)
 )
+
+type migratedFromInfo struct {
+	chatID         int64
+	maxID          int
+	availableMinID int
+}
+
+func (m migratedFromInfo) canBackfill() bool {
+	return m.chatID != 0 && m.availableMinID == 0
+}
+
+func (tc *TelegramClient) getMigratedFromInfo(ctx context.Context, channelPeer *tg.InputPeerChannel) (migratedFromInfo, error) {
+	if info, ok := tc.migratedFrom.Get(channelPeer.ChannelID); ok {
+		return info, nil
+	}
+	fullChat, err := APICallWithUpdates(ctx, tc, func() (*tg.MessagesChatFull, error) {
+		var resp *tg.MessagesChatFull
+		retry := true
+		attempts := 0
+		var err error
+		for retry && attempts < 5 {
+			resp, err = tc.client.API().ChannelsGetFullChannel(ctx, &tg.InputChannel{
+				ChannelID:  channelPeer.ChannelID,
+				AccessHash: channelPeer.AccessHash,
+			})
+			retry, err = tgerr.FloodWait(ctx, err)
+			attempts++
+		}
+		return resp, err
+	})
+	if err != nil {
+		return migratedFromInfo{}, err
+	}
+	channelFull, ok := fullChat.FullChat.(*tg.ChannelFull)
+	if !ok {
+		return migratedFromInfo{}, fmt.Errorf("unexpected full chat type %T", fullChat.FullChat)
+	}
+	migratedFromChatID, _ := channelFull.GetMigratedFromChatID()
+	migratedFromMaxID, _ := channelFull.GetMigratedFromMaxID()
+	availableMinID, _ := channelFull.GetAvailableMinID()
+	info := migratedFromInfo{
+		chatID:         migratedFromChatID,
+		maxID:          migratedFromMaxID,
+		availableMinID: availableMinID,
+	}
+	tc.migratedFrom.Set(channelPeer.ChannelID, info)
+	return info, nil
+}
+
+func (tc *TelegramClient) clampMigratedOffsetID(ctx context.Context, portal *bridgev2.Portal, ts time.Time, offsetID int) int {
+	sameTSIDs, err := tc.main.Store.GetMigratedMessageIDsAtTimestamp(ctx, tc.main.Bridge.ID, portal.PortalKey, ts)
+	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to get migrated message IDs at anchor timestamp")
+		return offsetID
+	}
+	for _, candidate := range sameTSIDs {
+		candidateID, candidateSuffix, ok := ids.ParseMigratedMessageID(candidate)
+		if !ok || (portal.Receiver == "" && candidateSuffix != tc.telegramUserID) {
+			continue
+		}
+		if offsetID == 0 || candidateID < offsetID {
+			offsetID = candidateID
+		}
+	}
+	return offsetID
+}
+
+func isMigratedChatUnavailableError(err error) bool {
+	rpcErr, ok := tgerr.As(err)
+	return ok && rpcErr.IsOneOf(
+		tg.ErrChatIDInvalid,
+		tg.ErrChatInvalid,
+		tg.ErrChannelPrivate,
+		tg.ErrPeerIDInvalid,
+	)
+}
+
+func messagesContainMigrateFrom(messages []tg.MessageClass) bool {
+	for _, msg := range messages {
+		if svc, ok := msg.(*tg.MessageService); ok {
+			if _, ok := svc.Action.(*tg.MessageActionChannelMigrateFrom); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // getTakeoutID blocks until the takeout ID is available.
 func (tc *TelegramClient) getTakeoutID(ctx context.Context) (takeoutID int64, err error) {
@@ -140,36 +226,97 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 	if err != nil {
 		return nil, err
 	}
-
-	var minID, offsetID int
-	aggressiveDedup := false
-	if fetchParams.AnchorMessage != nil {
-		if fetchParams.Forward {
-			_, minID, err = ids.ParseMessageID(fetchParams.AnchorMessage.ID)
-		} else {
-			_, offsetID, err = ids.ParseMessageID(fetchParams.AnchorMessage.ID)
-		}
-		if err != nil {
-			// This can happen if the oldest message is something like a call log
-			log.Warn().Err(err).Msg("Failed to parse anchor message ID")
-			aggressiveDedup = true
-		}
-	}
-	if !fetchParams.Forward && fetchParams.Cursor != "" {
-		cursorID, err := strconv.Atoi(string(fetchParams.Cursor))
-		if err != nil {
-			log.Warn().Err(err).Str("cursor", string(fetchParams.Cursor)).Msg("Failed to parse pagination cursor")
-		} else if offsetID == 0 || cursorID < offsetID {
-			offsetID = cursorID
-		}
-	}
-	origOffsetID := offsetID
-	if fetchParams.Portal.Metadata.(*PortalMetadata).IsForumGeneral {
-		topicID = 1
-	}
 	if topicID == ids.TopicIDSpaceRoom {
 		return nil, nil
 	}
+	channelPeer, isChannel := peer.(*tg.InputPeerChannel)
+	portalTopicID := topicID
+	canUseMigratedChat := isChannel && portalTopicID == 0
+	portal := fetchParams.Portal
+	portalMeta := portal.Metadata.(*PortalMetadata)
+
+	var minID, offsetID, offsetDate int
+	aggressiveDedup := false
+	useMigratedChat := false
+	if fetchParams.AnchorMessage != nil {
+		if fetchParams.Forward {
+			_, minID, err = ids.ParseMessageID(fetchParams.AnchorMessage.ID)
+			if err != nil {
+				log.Warn().Err(err).Msg("Failed to parse anchor message ID")
+				aggressiveDedup = true
+			}
+		} else if migratedID, migratedSuffix, ok := ids.ParseMigratedMessageID(fetchParams.AnchorMessage.ID); ok && (!isChannel || portalTopicID == 0) {
+			if portal.Receiver != "" || migratedSuffix == tc.telegramUserID {
+				offsetID = tc.clampMigratedOffsetID(ctx, portal, fetchParams.AnchorMessage.Timestamp, migratedID)
+			} else if ownID := tc.clampMigratedOffsetID(ctx, portal, fetchParams.AnchorMessage.Timestamp, 0); ownID > 0 {
+				offsetID = ownID
+			} else {
+				offsetDate = int(fetchParams.AnchorMessage.Timestamp.Unix())
+				aggressiveDedup = true
+			}
+			if canUseMigratedChat {
+				useMigratedChat = true
+			}
+		} else {
+			_, offsetID, err = ids.ParseMessageID(fetchParams.AnchorMessage.ID)
+			if err != nil {
+				log.Warn().Err(err).Msg("Failed to parse anchor message ID")
+				aggressiveDedup = true
+			}
+		}
+	}
+	if !fetchParams.Forward && fetchParams.Cursor != "" {
+		cursorID, cursorUserID, cursorMigrated, err := ids.ParsePaginationCursor(fetchParams.Cursor)
+		if err != nil {
+			log.Warn().Err(err).Str("cursor", string(fetchParams.Cursor)).Msg("Failed to parse pagination cursor")
+		} else if cursorMigrated {
+			if canUseMigratedChat {
+				sameCursorUser := cursorUserID == tc.telegramUserID || (cursorUserID == 0 && portal.Receiver != "")
+				if sameCursorUser {
+					if !useMigratedChat {
+						useMigratedChat = true
+						offsetID = cursorID
+						offsetDate = 0
+						if fetchParams.AnchorMessage != nil {
+							offsetID = tc.clampMigratedOffsetID(ctx, portal, fetchParams.AnchorMessage.Timestamp, offsetID)
+						}
+					} else if cursorID > 0 && (offsetID == 0 || cursorID < offsetID) {
+						offsetID = cursorID
+						offsetDate = 0
+					}
+				} else if !useMigratedChat {
+					useMigratedChat = true
+					offsetID = 0
+					offsetDate = 0
+					aggressiveDedup = true
+				}
+			}
+		} else if !useMigratedChat && cursorID > 0 && (offsetID == 0 || cursorID < offsetID) {
+			offsetID = cursorID
+		}
+	}
+	if useMigratedChat {
+		migratedInfo, err := tc.getMigratedFromInfo(ctx, channelPeer)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get pre-migration chat info: %w", err)
+		} else if !migratedInfo.canBackfill() {
+			return &bridgev2.FetchMessagesResponse{
+				HasMore: false,
+				Forward: false,
+			}, nil
+		}
+		if offsetID == 0 && offsetDate == 0 && migratedInfo.maxID > 0 {
+			offsetID = migratedInfo.maxID
+			if fetchParams.AnchorMessage != nil {
+				offsetID = tc.clampMigratedOffsetID(ctx, portal, fetchParams.AnchorMessage.Timestamp, offsetID)
+			}
+		}
+		peer = &tg.InputPeerChat{ChatID: migratedInfo.chatID}
+		topicID = 0
+	} else if portalMeta.IsForumGeneral {
+		topicID = 1
+	}
+	origOffsetID := offsetID
 	if topicID > 0 {
 		aggressiveDedup = true
 	}
@@ -186,18 +333,14 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 			}
 		}
 		return &tg.MessagesGetHistoryRequest{
-			Peer:     peer,
-			Limit:    min(limit, chunkLimit),
-			MinID:    minID,
-			OffsetID: offsetID,
+			Peer:       peer,
+			Limit:      min(limit, chunkLimit),
+			MinID:      minID,
+			OffsetID:   offsetID,
+			OffsetDate: offsetDate,
 		}
 	}
-	var messages []tg.MessageClass
-	dedupMessageIDs := make(exmaps.Set[int])
-	requestCount := 0
-	for limit > 0 {
-		requestCount++
-		req := makeReq()
+	fetchOnce := func(req bin.Object) (tg.ModifiedMessagesMessages, error) {
 		if takeoutID != 0 {
 			req = &tg.InvokeWithTakeoutRequest{TakeoutID: takeoutID, Query: req}
 		}
@@ -229,12 +372,30 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 		if err != nil {
 			if tgerr.Is(err, tg.ErrTakeoutInvalid) {
 				tc.metadata.TakeoutID = 0
-				err := tc.userLogin.Save(ctx)
-				if err != nil {
-					log.Err(err).Msg("Failed to save user login after clearing takeout ID")
+				saveErr := tc.userLogin.Save(ctx)
+				if saveErr != nil {
+					log.Err(saveErr).Msg("Failed to save user login after clearing takeout ID")
 				} else {
 					log.Debug().Msg("Cleared invalid takeout ID")
 				}
+			}
+			return nil, err
+		}
+		return resp, nil
+	}
+	var messages []tg.MessageClass
+	dedupMessageIDs := make(exmaps.Set[int])
+	requestCount := 0
+	for limit > 0 {
+		requestCount++
+		resp, err := fetchOnce(makeReq())
+		if err != nil {
+			if useMigratedChat && isMigratedChatUnavailableError(err) {
+				log.Debug().Err(err).Msg("Pre-migration chat unavailable during backward backfill")
+				return &bridgev2.FetchMessagesResponse{
+					HasMore: false,
+					Forward: false,
+				}, nil
 			}
 			return nil, err
 		}
@@ -294,17 +455,72 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 		}
 	}
 
-	portal := fetchParams.Portal
+	onlyMigrateFrom := len(messages) == 1 && messagesContainMigrateFrom(messages)
+	emptySupergroup := len(messages) == 0
+	var boundaryMigratedInfo migratedFromInfo
+	var boundaryMigratedInfoErr error
+	hasBoundaryMigratedInfo := false
+	if !fetchParams.Forward && !useMigratedChat && requestCount > 0 && canUseMigratedChat && (emptySupergroup || onlyMigrateFrom) {
+		boundaryMigratedInfo, boundaryMigratedInfoErr = tc.getMigratedFromInfo(ctx, channelPeer)
+		hasBoundaryMigratedInfo = true
+		if boundaryMigratedInfoErr != nil {
+			if emptySupergroup {
+				return nil, fmt.Errorf("failed to get pre-migration chat info: %w", boundaryMigratedInfoErr)
+			}
+			log.Warn().Err(boundaryMigratedInfoErr).Msg("Failed to get pre-migration chat info at migration boundary")
+		} else if boundaryMigratedInfo.canBackfill() {
+			useMigratedChat = true
+			peer = &tg.InputPeerChat{ChatID: boundaryMigratedInfo.chatID}
+			topicID = 0
+			offsetDate = 0
+			offsetID = boundaryMigratedInfo.maxID
+			if fetchParams.AnchorMessage != nil {
+				offsetID = tc.clampMigratedOffsetID(ctx, portal, fetchParams.AnchorMessage.Timestamp, offsetID)
+			}
+			origOffsetID = offsetID
+			resp, err := fetchOnce(makeReq())
+			if err != nil {
+				if isMigratedChatUnavailableError(err) {
+					log.Debug().Err(err).Int64("migrated_from_chat_id", boundaryMigratedInfo.chatID).Msg("Pre-migration chat unavailable during backward backfill")
+					return &bridgev2.FetchMessagesResponse{
+						HasMore: false,
+						Forward: false,
+					}, nil
+				}
+				return nil, err
+			}
+			messages = resp.GetMessages()
+		}
+	}
 
 	// If the first message is the last read message, mark the chat as read
 	// during backfill.
 	markRead := fetchParams.Forward &&
 		len(messages) > 0 &&
-		portal.Metadata.(*PortalMetadata).ReadUpTo == messages[0].GetID()
+		portalMeta.ReadUpTo == messages[0].GetID()
 
 	var cursor networkid.PaginationCursor
+	hasMore := len(messages) > 0
 	if len(messages) > 0 && !fetchParams.Forward {
-		cursor = ids.MakePaginationCursorID(messages[len(messages)-1].GetID())
+		if useMigratedChat {
+			cursor = ids.MakeMigratedPaginationCursorID(messages[len(messages)-1].GetID(), tc.telegramUserID)
+		} else if canUseMigratedChat && messagesContainMigrateFrom(messages) {
+			if !hasBoundaryMigratedInfo {
+				boundaryMigratedInfo, boundaryMigratedInfoErr = tc.getMigratedFromInfo(ctx, channelPeer)
+			}
+			if boundaryMigratedInfoErr != nil {
+				if !hasBoundaryMigratedInfo {
+					log.Warn().Err(boundaryMigratedInfoErr).Msg("Failed to get pre-migration chat info at migration boundary")
+				}
+				cursor = ids.MakePaginationCursorID(messages[len(messages)-1].GetID())
+			} else if boundaryMigratedInfo.canBackfill() {
+				cursor = ids.MakeMigratedPaginationCursorID(boundaryMigratedInfo.maxID, tc.telegramUserID)
+			} else {
+				hasMore = false
+			}
+		} else {
+			cursor = ids.MakePaginationCursorID(messages[len(messages)-1].GetID())
+		}
 	}
 
 	var backfillMessages []*bridgev2.BackfillMessage
@@ -329,7 +545,7 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 			continue
 		}
 
-		sender := tc.getEventSender(baseMsg, !portal.Metadata.(*PortalMetadata).IsSuperGroup)
+		sender := tc.getEventSender(baseMsg, !portalMeta.IsSuperGroup)
 		intent, ok := portal.GetIntentFor(ctx, sender, tc.userLogin, bridgev2.RemoteEventBackfill)
 		if !ok {
 			continue
@@ -348,12 +564,18 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 			return nil, err
 		}
 
+		msgID := ids.GetMessageIDFromMessage(baseMsg)
+		streamOrder := int64(baseMsg.GetID())
+		if useMigratedChat {
+			msgID = ids.MakeMigratedMessageID(baseMsg.GetID(), tc.telegramUserID)
+			streamOrder = 0
+		}
 		backfillMessage := bridgev2.BackfillMessage{
 			ConvertedMessage: converted,
 			Sender:           sender,
-			ID:               ids.GetMessageIDFromMessage(baseMsg),
+			ID:               msgID,
 			Timestamp:        time.Unix(int64(baseMsg.GetDate()), 0),
-			StreamOrder:      int64(baseMsg.GetID()),
+			StreamOrder:      streamOrder,
 		}
 
 		if reactions, ok := baseMsg.GetReactions(); ok {
@@ -392,7 +614,7 @@ func (tc *TelegramClient) FetchMessages(ctx context.Context, fetchParams bridgev
 	return &bridgev2.FetchMessagesResponse{
 		Messages: backfillMessages,
 		Cursor:   cursor,
-		HasMore:  len(messages) > 0,
+		HasMore:  hasMore,
 		Forward:  fetchParams.Forward,
 		MarkRead: markRead,
 

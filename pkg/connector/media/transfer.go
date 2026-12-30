@@ -560,8 +560,8 @@ func (t *ReadyTransferer) StickerDirectDownloadURL(ctx context.Context, br *brid
 }
 
 // DirectDownloadURL returns the direct download URL for the media.
-func (t *ReadyTransferer) DirectDownloadURL(ctx context.Context, loggedInUserID int64, portal *bridgev2.Portal, msgID int, thumbnail bool, telegramMediaID int64) (id.ContentURIString, *event.FileInfo, error) {
-	peerType, chatID, _, err := ids.ParsePortalID(portal.ID)
+func (t *ReadyTransferer) DirectDownloadURL(ctx context.Context, loggedInUserID int64, portal *bridgev2.Portal, msgPeer tg.PeerClass, msgID int, thumbnail bool, telegramMediaID int64) (id.ContentURIString, *event.FileInfo, error) {
+	peerType, chatID, err := ids.ParseMessagePeer(msgPeer, portal.ID)
 	if err != nil {
 		return "", nil, err
 	}

@@ -72,6 +72,28 @@ func (c *Container) GetLastTelegramMessageID(ctx context.Context, bridgeID netwo
 	return
 }
 
+const getMigratedMessageIDsAtTimestampQuery = `
+	SELECT id FROM message
+	WHERE bridge_id=$1 AND room_id=$2 AND room_receiver=$3 AND timestamp=$4 AND id LIKE 'migrated:%'
+`
+
+func (c *Container) GetMigratedMessageIDsAtTimestamp(ctx context.Context, bridgeID networkid.BridgeID, portalKey networkid.PortalKey, ts time.Time) ([]networkid.MessageID, error) {
+	rows, err := c.Query(ctx, getMigratedMessageIDsAtTimestampQuery, bridgeID, portalKey.ID, portalKey.Receiver, ts.UnixNano())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []networkid.MessageID
+	for rows.Next() {
+		var messageID networkid.MessageID
+		if err = rows.Scan(&messageID); err != nil {
+			return nil, err
+		}
+		result = append(result, messageID)
+	}
+	return result, rows.Err()
+}
+
 func (c *Container) NamespaceMigratedMessages(ctx context.Context, bridgeID networkid.BridgeID, portalKey networkid.PortalKey) (int64, error) {
 	res, err := c.Exec(
 		ctx,
