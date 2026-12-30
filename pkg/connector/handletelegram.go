@@ -360,7 +360,7 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 		}
 		return nil
 	case *tg.MessageService:
-		err := tc.handleServiceMessage(ctx, msg)
+		err := tc.handleServiceMessage(ctx, entities, msg)
 		tc.recentMessageRooms.Push(ids.GetMessageIDFromMessage(msg), tc.makePortalKeyFromPeer(msg.PeerID, tc.getTopicID(ctx, msg.PeerID, msg.ReplyTo)))
 		return err
 	default:
@@ -398,9 +398,15 @@ func rawGetTopicID(rawReplyTo tg.MessageReplyHeaderClass) int {
 	return 0
 }
 
-func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.MessageService) error {
+func (tc *TelegramClient) handleServiceMessage(ctx context.Context, entities tg.Entities, msg *tg.MessageService) error {
 	log := zerolog.Ctx(ctx)
-	sender := tc.getEventSender(msg, false)
+	var isBroadcastChannel bool
+	if peer, ok := msg.PeerID.(*tg.PeerChannel); ok {
+		if c, ok := entities.Channels[peer.ChannelID]; ok && !c.GetMegagroup() {
+			isBroadcastChannel = true
+		}
+	}
+	sender := tc.getEventSender(msg, isBroadcastChannel)
 
 	eventMeta := simplevent.EventMeta{
 		PortalKey: tc.makePortalKeyFromPeer(msg.PeerID, tc.getTopicID(ctx, msg.PeerID, msg.ReplyTo)),
@@ -487,7 +493,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 			ChatInfoChange: &bridgev2.ChatInfoChange{
 				MemberChanges: &bridgev2.ChatMemberList{
 					MemberMap: bridgev2.ChatMemberMap{}.Set(bridgev2.ChatMember{
-						EventSender: sender,
+						EventSender: tc.getEventSender(msg, false),
 						Membership:  event.MembershipJoin,
 					}),
 				},
@@ -776,7 +782,19 @@ type extendedEventSenderable interface {
 	GetGuestchatViaFrom() (value tg.PeerClass, ok bool)
 }
 
+func isBotServiceAction(action tg.MessageActionClass) bool {
+	switch action.(type) {
+	case *tg.MessageActionBoostApply, *tg.MessageActionGroupCallScheduled:
+		return true
+	default:
+		return false
+	}
+}
+
 func (tc *TelegramClient) getEventSender(msg baseTGMessage, isBroadcastChannel bool) bridgev2.EventSender {
+	if svc, ok := msg.(*tg.MessageService); ok && isBotServiceAction(svc.Action) {
+		return bridgev2.EventSender{}
+	}
 	if isBroadcastChannel && msg.GetPeerID().TypeID() == tg.PeerChannelTypeID {
 		// Always send as the channel in broadcast channels. We set a
 		// per-message profile to indicate the actual user it was from.

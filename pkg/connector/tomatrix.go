@@ -313,6 +313,56 @@ func (tc *TelegramClient) convertToMatrix(
 	return
 }
 
+const actionMessageTelegramBoost event.BeeperActionMessageType = "telegram_boost"
+
+func (tc *TelegramClient) getServiceGhostName(ctx context.Context, ghostID networkid.UserID) string {
+	ghost, err := tc.main.Bridge.GetGhostByID(ctx, ghostID)
+	if err != nil || ghost == nil {
+		return ""
+	}
+	if ghost.Name == "" && tc.client != nil {
+		if info, infoErr := tc.GetUserInfo(ctx, ghost); infoErr != nil {
+			zerolog.Ctx(ctx).Debug().Err(infoErr).Str("ghost_id", string(ghostID)).Msg("Failed to get info for service notice")
+		} else if info != nil {
+			ghost.UpdateInfo(ctx, info)
+		}
+	}
+	return ghost.Name
+}
+
+func (tc *TelegramClient) getServiceActorName(ctx context.Context, portal *bridgev2.Portal, msg *tg.MessageService) string {
+	var peer tg.PeerClass
+	if fromID, ok := msg.GetFromID(); ok {
+		peer = fromID
+	} else if msg.GetOut() {
+		peer = &tg.PeerUser{UserID: tc.telegramUserID}
+	}
+	switch from := peer.(type) {
+	case *tg.PeerUser:
+		if from.UserID != 0 {
+			if name := tc.getServiceGhostName(ctx, ids.MakeUserID(from.UserID)); name != "" {
+				return name
+			}
+			if username, err := tc.main.Store.Username.Get(ctx, ids.PeerTypeUser, from.UserID); err == nil && username != "" {
+				return "@" + username
+			}
+		}
+	case *tg.PeerChannel:
+		if from.ChannelID != 0 {
+			if name := tc.getServiceGhostName(ctx, ids.MakeChannelUserID(from.ChannelID)); name != "" {
+				return name
+			}
+			if peerCh, ok := msg.PeerID.(*tg.PeerChannel); ok && peerCh.ChannelID == from.ChannelID && portal != nil && portal.Name != "" {
+				return portal.Name
+			}
+			if username, err := tc.main.Store.Username.Get(ctx, ids.PeerTypeChannel, from.ChannelID); err == nil && username != "" {
+				return "@" + username
+			}
+		}
+	}
+	return "Someone"
+}
+
 func (tc *TelegramClient) convertServiceToMatrix(
 	ctx context.Context,
 	portal *bridgev2.Portal,
@@ -359,11 +409,29 @@ func (tc *TelegramClient) convertServiceToMatrix(
 	case *tg.MessageActionCustomAction:
 		cm = wrapTextInConvertedContent(action.Message)
 	case *tg.MessageActionBoostApply:
-		if action.Boosts > 1 {
-			cm = wrapTextInConvertedContent("Boosted the group %d times", action.Boosts)
-		} else {
-			cm = wrapTextInConvertedContent("Boosted the group")
+		actor := tc.getServiceActorName(ctx, portal, msg)
+		target := "group"
+		if portal != nil {
+			if peerType, _, _, err := ids.ParsePortalID(portal.ID); err == nil && peerType == ids.PeerTypeChannel {
+				if meta, ok := portal.Metadata.(*PortalMetadata); ok && meta != nil && !meta.IsSuperGroup {
+					target = "channel"
+				}
+			}
 		}
+		var body string
+		if action.Boosts > 1 {
+			body = fmt.Sprintf("%s boosted the %s %d times", actor, target, action.Boosts)
+		} else {
+			body = fmt.Sprintf("%s boosted the %s", actor, target)
+		}
+		cm = wrapConvertedContent(&event.MessageEventContent{
+			MsgType:  event.MsgNotice,
+			Body:     body,
+			Mentions: &event.Mentions{},
+			BeeperActionMessage: &event.BeeperActionMessage{
+				Type: actionMessageTelegramBoost,
+			},
+		})
 	case *tg.MessageActionSetChatTheme:
 		body := "Changed the chat theme"
 		if theme, ok := action.Theme.(*tg.ChatTheme); ok && theme.Emoticon == "" {
@@ -489,8 +557,9 @@ func (tc *TelegramClient) convertServiceToMatrix(
 	case *tg.MessageActionGroupCallScheduled:
 		start := time.Unix(int64(action.ScheduleDate), 0)
 		cm = wrapConvertedContent(&event.MessageEventContent{
-			MsgType: event.MsgNotice,
-			Body:    fmt.Sprintf("Video chat scheduled for %s", start.Format("Jan 2, 15:04")),
+			MsgType:  event.MsgNotice,
+			Body:     fmt.Sprintf("Video chat scheduled for %s", start.Format("Jan 2, 15:04")),
+			Mentions: &event.Mentions{},
 			BeeperActionMessage: &event.BeeperActionMessage{
 				Type:     "call_scheduled",
 				CallType: event.BeeperActionMessageCallTypeVideo,
