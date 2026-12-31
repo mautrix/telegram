@@ -538,7 +538,10 @@ func (tc *TelegramClient) finalizeConvertedMessage(
 	if replyTo, ok := msg.GetReplyTo(); ok {
 		switch replyTo := replyTo.(type) {
 		case *tg.MessageReplyHeader:
-			if (replyTo.ReplyToTopID != 0 || !replyTo.ForumTopic) && replyTo.ReplyToTopID != replyTo.ReplyToMsgID {
+			_, isUser := msg.GetPeerID().(*tg.PeerUser)
+			_, _, portalTopicID, _ := ids.ParsePortalID(portal.ID)
+			isForumTopicReply := replyTo.ForumTopic && (isUser || portalTopicID > 0 || portal.Metadata.(*PortalMetadata).IsForumGeneral)
+			if replyTo.ReplyToMsgID != 0 && (!isForumTopicReply || (replyTo.ReplyToTopID != 0 && replyTo.ReplyToTopID != replyTo.ReplyToMsgID)) {
 				cm.ReplyTo = &networkid.MessageOptionalPartID{}
 				if peerID, present := replyTo.GetReplyToPeerID(); present {
 					cm.ReplyTo.MessageID = ids.MakeMessageID(peerID, replyTo.ReplyToMsgID)
@@ -546,7 +549,6 @@ func (tc *TelegramClient) finalizeConvertedMessage(
 					cm.ReplyTo.MessageID = ids.MakeMessageID(portal.PortalKey, replyTo.ReplyToMsgID)
 				}
 			}
-			_, isUser := msg.GetPeerID().(*tg.PeerUser)
 			if isUser && replyTo.ForumTopic {
 				cm.ThreadRoot = ptr.Ptr(ids.MakeMessageID(portal.PortalKey, cmp.Or(replyTo.ReplyToTopID, replyTo.ReplyToMsgID)))
 			}
