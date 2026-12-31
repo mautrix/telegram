@@ -770,18 +770,12 @@ func (tc *TelegramClient) fetchFullChannelAndMigrate(ctx context.Context, channe
 			return nil, bridgev2.ReIDResultError, fmt.Errorf("failed to get channel access hash: %w", err)
 		}
 	}
-	var fullChat *tg.MessagesChatFull
-	var err error
-	retry := true
-	for attempts := 0; retry && attempts < 5; attempts++ {
-		fullChat, err = APICallWithUpdates(ctx, tc, func() (*tg.MessagesChatFull, error) {
-			return tc.client.API().ChannelsGetFullChannel(ctx, &tg.InputChannel{
-				ChannelID:  channelID,
-				AccessHash: accessHash,
-			})
+	fullChat, err := APICallWithUpdates(ctx, tc, func() (*tg.MessagesChatFull, error) {
+		return tc.client.API().ChannelsGetFullChannel(ctx, &tg.InputChannel{
+			ChannelID:  channelID,
+			AccessHash: accessHash,
 		})
-		retry, err = tgerr.FloodWait(ctx, err)
-	}
+	})
 	if err != nil {
 		return nil, bridgev2.ReIDResultError, err
 	}
