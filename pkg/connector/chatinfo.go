@@ -181,6 +181,7 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.C
 			info.ParentID = ptr.Ptr(networkid.PortalID(""))
 		}
 		_, _, topicID, _ := ids.ParsePortalID(portalID)
+		tc.channelForum.Set(chat.ID, chat.Forum)
 		if chat.Forum {
 			if topicID == ids.TopicIDSpaceRoom {
 				info.Type = ptr.Ptr(database.RoomTypeSpace)
@@ -739,6 +740,9 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 				})
 			})
 			if err != nil {
+				if tgerr.Is(err, "CHANNEL_FORUM_MISSING") {
+					tc.channelForum.Set(id, false)
+				}
 				return nil, err
 			}
 			channel, topic, err := getTopicInfoFromResponse(resp, id, topicID)

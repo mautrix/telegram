@@ -146,12 +146,14 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 			}
 		})
 		if err != nil {
+			tc.channelForum.Delete(update.ChannelID)
 			if tgerr.Is(err, tg.ErrChannelInvalid, tg.ErrChannelPrivate) {
 				return tc.selfLeaveChat(ctx, portalKey, fmt.Errorf("error fetching after UpdateChannel: %w", err))
 			}
 			log.Err(err).Msg("Failed to get channel info after UpdateChannel event")
 			return nil
 		} else if len(chats.GetChats()) != 1 {
+			tc.channelForum.Delete(update.ChannelID)
 			log.Warn().Int("chat_count", len(chats.GetChats())).Msg("Got more than 1 chat in GetChannels response")
 			return nil
 		}
@@ -165,6 +167,9 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 			log.Error().Type("chat_type", firstChat).Msg("Expected channel, got something else. Leaving the channel.")
 			return tc.selfLeaveChat(ctx, portalKey, fmt.Errorf("channel not returned in getChannels after UpdateChannel"))
 		}
+	}
+	if channel != nil {
+		tc.channelForum.Set(channel.ID, channel.Forum)
 	}
 	if (channel != nil && channel.Left) || (community != nil && community.Left) {
 		log.Debug().Msg("Update was for a left channel. Leaving the channel.")
@@ -324,7 +329,7 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 			log.Info().Int64("user_id", contact.UserID).Msg("received contact")
 		}
 
-		topicID := tc.getTopicID(ctx, msg.PeerID, msg.ReplyTo)
+		topicID := tc.getTopicID(ctx, entities, msg.PeerID, msg.ReplyTo)
 		portalKey := tc.makePortalKeyFromPeer(msg.PeerID, topicID)
 		msgID := ids.GetMessageIDFromMessage(msg)
 		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[*tg.Message]{
@@ -349,7 +354,7 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 			ConvertMessageFunc: tc.convertToMatrix,
 		})
 		tc.recentMessageRooms.Push(msgID, portalKey)
-		tc.trackPendingWebPage(msg)
+		tc.trackPendingWebPage(msg, topicID)
 
 		if err := resultToError(res); err != nil {
 			return err
@@ -360,8 +365,9 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 		}
 		return nil
 	case *tg.MessageService:
-		err := tc.handleServiceMessage(ctx, msg)
-		tc.recentMessageRooms.Push(ids.GetMessageIDFromMessage(msg), tc.makePortalKeyFromPeer(msg.PeerID, tc.getTopicID(ctx, msg.PeerID, msg.ReplyTo)))
+		topicID := tc.getTopicID(ctx, entities, msg.PeerID, msg.ReplyTo)
+		err := tc.handleServiceMessage(ctx, msg, topicID)
+		tc.recentMessageRooms.Push(ids.GetMessageIDFromMessage(msg), tc.makePortalKeyFromPeer(msg.PeerID, topicID))
 		return err
 	default:
 		log.Warn().
@@ -371,15 +377,53 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 	}
 }
 
-func (tc *TelegramClient) getTopicID(ctx context.Context, peerID tg.PeerClass, rawReplyTo tg.MessageReplyHeaderClass) int {
+func (tc *TelegramClient) isChannelForum(ctx context.Context, entities tg.Entities, channelID int64, allowFetch bool) bool {
+	if channel, ok := entities.Channels[channelID]; ok {
+		tc.channelForum.Set(channelID, channel.Forum)
+		return channel.Forum
+	} else if isForum, ok := tc.channelForum.Get(channelID); ok {
+		return isForum
+	}
+	if allowFetch {
+		channel, err := tc.getSingleChannel(ctx, channelID)
+		if err == nil {
+			tc.channelForum.Set(channelID, channel.Forum)
+			return channel.Forum
+		}
+		zerolog.Ctx(ctx).Err(err).Int64("channel_id", channelID).Msg("Failed to get channel info to check forum state")
+	}
+	generalPortal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0))
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Int64("channel_id", channelID).Msg("Failed to get channel portal to check forum state")
+	} else if generalPortal != nil && generalPortal.MXID != "" {
+		return generalPortal.Metadata.(*PortalMetadata).IsForumGeneral
+	}
+	return true
+}
+
+func (tc *TelegramClient) getExistingMessagePortalKey(ctx context.Context, msgID networkid.MessageID) (networkid.PortalKey, bool, error) {
+	if portalKey, ok := tc.recentMessageRooms.Get(msgID); ok {
+		return portalKey, true, nil
+	} else if part, err := tc.main.Bridge.DB.Message.GetFirstPartByID(ctx, tc.loginID, msgID); err != nil {
+		return networkid.PortalKey{}, false, err
+	} else if part != nil {
+		return part.Room, true, nil
+	}
+	return networkid.PortalKey{}, false, nil
+}
+
+func (tc *TelegramClient) getTopicID(ctx context.Context, entities tg.Entities, peerID tg.PeerClass, rawReplyTo tg.MessageReplyHeaderClass) int {
 	topicID := rawGetTopicID(rawReplyTo)
-	if topicID != 0 {
-		channelPeer, ok := peerID.(*tg.PeerChannel)
-		if ok {
-			err := tc.main.Store.Topic.Add(ctx, channelPeer.GetChannelID(), topicID)
-			if err != nil {
-				zerolog.Ctx(ctx).Err(err).Msg("Failed to save topic ID")
-			}
+	if topicID == 0 {
+		return 0
+	}
+	if channelPeer, ok := peerID.(*tg.PeerChannel); ok {
+		if !tc.isChannelForum(ctx, entities, channelPeer.ChannelID, true) {
+			return 0
+		}
+		err := tc.main.Store.Topic.Add(ctx, channelPeer.GetChannelID(), topicID)
+		if err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to save topic ID")
 		}
 	}
 	return topicID
@@ -398,12 +442,12 @@ func rawGetTopicID(rawReplyTo tg.MessageReplyHeaderClass) int {
 	return 0
 }
 
-func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.MessageService) error {
+func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.MessageService, topicID int) error {
 	log := zerolog.Ctx(ctx)
 	sender := tc.getEventSender(msg, false)
 
 	eventMeta := simplevent.EventMeta{
-		PortalKey: tc.makePortalKeyFromPeer(msg.PeerID, tc.getTopicID(ctx, msg.PeerID, msg.ReplyTo)),
+		PortalKey: tc.makePortalKeyFromPeer(msg.PeerID, topicID),
 		Sender:    sender,
 		Timestamp: time.Unix(int64(msg.Date), 0),
 		LogContext: func(c zerolog.Context) zerolog.Context {
@@ -937,6 +981,7 @@ func (tc *TelegramClient) updateGhost(ctx context.Context, userID int64, user *t
 }
 
 func (tc *TelegramClient) updateChannel(ctx context.Context, channel *tg.Channel) (*bridgev2.UserInfo, error) {
+	tc.channelForum.Set(channel.ID, channel.Forum)
 	// TODO resync portal metadata?
 	userInfo, err := tc.wrapChannelGhostInfo(ctx, channel)
 	if err != nil {
@@ -1087,11 +1132,11 @@ func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.Up
 	case *tg.UpdateDeleteChannelMessages:
 		return tc.onDeleteMessages(ctx, update.ChannelID, update)
 	case *tg.UpdateEditMessage:
-		return tc.onMessageEdit(ctx, update)
+		return tc.onMessageEdit(ctx, e, update)
 	case *tg.UpdateEditChannelMessage:
-		return tc.onMessageEdit(ctx, update)
+		return tc.onMessageEdit(ctx, e, update)
 	case *tg.UpdateMessageReactions:
-		return tc.onMessageReactions(ctx, update)
+		return tc.onMessageReactions(ctx, e, update)
 	case *tg.UpdateBotMessageReaction:
 		return tc.onBotMessageReaction(ctx, update)
 	case *tg.UpdateUserTyping:
@@ -1103,7 +1148,11 @@ func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.Up
 		}
 		return tc.handleTyping(ctx, tc.makePortalKeyFromID(ids.PeerTypeChat, update.ChatID, 0), tc.getPeerSender(update.FromID), update.Action)
 	case *tg.UpdateChannelUserTyping:
-		return tc.handleTyping(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, update.ChannelID, update.TopMsgID), tc.getPeerSender(update.FromID), update.Action)
+		topicID := update.TopMsgID
+		if topicID != 0 && !tc.isChannelForum(ctx, e, update.ChannelID, false) {
+			topicID = 0
+		}
+		return tc.handleTyping(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, update.ChannelID, topicID), tc.getPeerSender(update.FromID), update.Action)
 	case *tg.UpdateReadHistoryOutbox:
 		return tc.updateReadReceipt(ctx, e, update)
 	case *tg.UpdateReadHistoryInbox:
@@ -1143,8 +1192,20 @@ func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.Up
 	}
 }
 
-func (tc *TelegramClient) onMessageReactions(ctx context.Context, update *tg.UpdateMessageReactions) error {
-	return tc.handleTelegramReactions(ctx, update.Peer, update.TopMsgID, update.MsgID, update.Reactions, "updateMessageReactions")
+func (tc *TelegramClient) onMessageReactions(ctx context.Context, entities tg.Entities, update *tg.UpdateMessageReactions) error {
+	var topicID int
+	if update.TopMsgID != 0 {
+		if channelPeer, ok := update.Peer.(*tg.PeerChannel); ok {
+			if portalKey, found, err := tc.getExistingMessagePortalKey(ctx, ids.MakeMessageID(update.Peer, update.MsgID)); err != nil {
+				return err
+			} else if found {
+				_, _, topicID, _ = ids.ParsePortalID(portalKey.ID)
+			} else if tc.isChannelForum(ctx, entities, channelPeer.ChannelID, false) {
+				topicID = update.TopMsgID
+			}
+		}
+	}
+	return tc.handleTelegramReactions(ctx, update.Peer, topicID, update.MsgID, update.Reactions, "updateMessageReactions")
 }
 
 func (tc *TelegramClient) onBotMessageReaction(ctx context.Context, update *tg.UpdateBotMessageReaction) error {
@@ -1219,7 +1280,7 @@ func (tc *TelegramClient) onBotMessageReaction(ctx context.Context, update *tg.U
 	}))
 }
 
-func (tc *TelegramClient) onMessageEdit(ctx context.Context, update IGetMessage) error {
+func (tc *TelegramClient) onMessageEdit(ctx context.Context, entities tg.Entities, update IGetMessage) error {
 	msg, ok := update.GetMessage().(*tg.Message)
 	if !ok {
 		if svcMsg, ok := update.GetMessage().(*tg.MessageService); ok {
@@ -1236,9 +1297,19 @@ func (tc *TelegramClient) onMessageEdit(ctx context.Context, update IGetMessage)
 			Msg("edit message is not *tg.Message")
 		return nil
 	}
-	tc.trackPendingWebPage(msg)
-
-	topicID := tc.getTopicID(ctx, msg.PeerID, msg.ReplyTo)
+	var topicID int
+	if rawTopicID := rawGetTopicID(msg.ReplyTo); rawTopicID != 0 {
+		if channelPeer, isChannel := msg.PeerID.(*tg.PeerChannel); isChannel {
+			if portalKey, found, err := tc.getExistingMessagePortalKey(ctx, ids.GetMessageIDFromMessage(msg)); err != nil {
+				return err
+			} else if found {
+				_, _, topicID, _ = ids.ParsePortalID(portalKey.ID)
+			} else if tc.isChannelForum(ctx, entities, channelPeer.ChannelID, false) {
+				topicID = rawTopicID
+			}
+		}
+	}
+	tc.trackPendingWebPage(msg, topicID)
 	// Channels don't use edits to signal reactions, and when sending the first reaction they send a no-op edit
 	// with an empty reactions list, which would confuse the handle method. Therefore, just don't sync reactions
 	// on channel message edits.
@@ -1323,11 +1394,12 @@ func (tc *TelegramClient) queueMessageEdit(ctx context.Context, msg *tg.Message,
 	return resultToError(res)
 }
 
-func (tc *TelegramClient) trackPendingWebPage(msg *tg.Message) {
+func (tc *TelegramClient) trackPendingWebPage(msg *tg.Message, topicID int) {
 	msgID := ids.GetMessageIDFromMessage(msg)
 	if media, ok := msg.Media.(*tg.MessageMediaWebPage); ok && media.Webpage.TypeID() == tg.WebPagePendingTypeID {
-		if !tc.pendingWebPages.Replace(msgID, msg) {
-			tc.pendingWebPages.Push(msgID, msg)
+		entry := &pendingWebPageMessage{msg: msg, topicID: topicID}
+		if !tc.pendingWebPages.Replace(msgID, entry) {
+			tc.pendingWebPages.Push(msgID, entry)
 		}
 	} else {
 		tc.pendingWebPages.Replace(msgID, nil)
@@ -1339,25 +1411,25 @@ func (tc *TelegramClient) onWebPage(ctx context.Context, rawWebpage tg.WebPageCl
 	if !ok {
 		return nil
 	}
-	var messages []*tg.Message
-	tc.pendingWebPages.Iter(func(_ networkid.MessageID, msg *tg.Message) error {
-		if msg == nil {
+	var messages []*pendingWebPageMessage
+	tc.pendingWebPages.Iter(func(_ networkid.MessageID, entry *pendingWebPageMessage) error {
+		if entry == nil {
 			return nil
 		}
-		pending, ok := msg.Media.(*tg.MessageMediaWebPage).Webpage.(*tg.WebPagePending)
+		pending, ok := entry.msg.Media.(*tg.MessageMediaWebPage).Webpage.(*tg.WebPagePending)
 		if ok && pending.ID == webpage.ID {
-			messages = append(messages, msg)
+			messages = append(messages, entry)
 		}
 		return nil
 	})
-	for _, msg := range messages {
-		tc.pendingWebPages.Replace(ids.GetMessageIDFromMessage(msg), nil)
-		media := *msg.Media.(*tg.MessageMediaWebPage)
+	for _, entry := range messages {
+		tc.pendingWebPages.Replace(ids.GetMessageIDFromMessage(entry.msg), nil)
+		media := *entry.msg.Media.(*tg.MessageMediaWebPage)
 		media.Webpage = webpage
-		edited := *msg
+		edited := *entry.msg
 		edited.Media = &media
 		edited.EditHide = true
-		err := tc.queueMessageEdit(ctx, &edited, rawGetTopicID(msg.ReplyTo), time.Time{})
+		err := tc.queueMessageEdit(ctx, &edited, entry.topicID, time.Time{})
 		if err != nil {
 			return err
 		}

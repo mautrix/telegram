@@ -535,10 +535,13 @@ func (tc *TelegramClient) finalizeConvertedMessage(
 	disappearingSetting *database.DisappearingSetting,
 ) error {
 	log := zerolog.Ctx(ctx)
+	_, _, portalTopicID, _ := ids.ParsePortalID(portal.ID)
 	if replyTo, ok := msg.GetReplyTo(); ok {
 		switch replyTo := replyTo.(type) {
 		case *tg.MessageReplyHeader:
-			if (replyTo.ReplyToTopID != 0 || !replyTo.ForumTopic) && replyTo.ReplyToTopID != replyTo.ReplyToMsgID {
+			_, isUser := msg.GetPeerID().(*tg.PeerUser)
+			isForumTopicReply := replyTo.ForumTopic && (isUser || portalTopicID > 0 || portal.Metadata.(*PortalMetadata).IsForumGeneral)
+			if replyTo.ReplyToMsgID != 0 && (!isForumTopicReply || (replyTo.ReplyToTopID != 0 && replyTo.ReplyToTopID != replyTo.ReplyToMsgID)) {
 				cm.ReplyTo = &networkid.MessageOptionalPartID{}
 				if peerID, present := replyTo.GetReplyToPeerID(); present {
 					cm.ReplyTo.MessageID = ids.MakeMessageID(peerID, replyTo.ReplyToMsgID)
@@ -546,7 +549,6 @@ func (tc *TelegramClient) finalizeConvertedMessage(
 					cm.ReplyTo.MessageID = ids.MakeMessageID(portal.PortalKey, replyTo.ReplyToMsgID)
 				}
 			}
-			_, isUser := msg.GetPeerID().(*tg.PeerUser)
 			if isUser && replyTo.ForumTopic {
 				cm.ThreadRoot = ptr.Ptr(ids.MakeMessageID(portal.PortalKey, cmp.Or(replyTo.ReplyToTopID, replyTo.ReplyToMsgID)))
 			}
@@ -583,7 +585,7 @@ func (tc *TelegramClient) finalizeConvertedMessage(
 	if cm.Parts[0].Extra == nil {
 		cm.Parts[0].Extra = make(map[string]any)
 	}
-	if externalURL := getMessageLink(msg); externalURL != "" {
+	if externalURL := getMessageLink(msg, portalTopicID); externalURL != "" {
 		cm.Parts[0].Extra["external_url"] = externalURL
 	}
 	if len(cm.Parts) > 1 {
@@ -602,7 +604,7 @@ func (tc *TelegramClient) finalizeConvertedMessage(
 	return nil
 }
 
-func getMessageLink(msg baseTGMessage) string {
+func getMessageLink(msg baseTGMessage, topicID int) string {
 	var chatID int64
 	switch peer := msg.GetPeerID().(type) {
 	case *tg.PeerChannel:
@@ -610,12 +612,8 @@ func getMessageLink(msg baseTGMessage) string {
 	default: // also PeerUser
 		return ""
 	}
-	replyTo, ok := msg.GetReplyTo()
-	if ok {
-		topicID := rawGetTopicID(replyTo)
-		if topicID > 0 {
-			return fmt.Sprintf("https://t.me/c/%d/%d/%d", chatID, topicID, msg.GetID())
-		}
+	if topicID > 0 {
+		return fmt.Sprintf("https://t.me/c/%d/%d/%d", chatID, topicID, msg.GetID())
 	}
 	return fmt.Sprintf("https://t.me/c/%d/%d", chatID, msg.GetID())
 }
