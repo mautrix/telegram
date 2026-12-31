@@ -694,6 +694,18 @@ func (tc *TelegramClient) GetChatInfo(ctx context.Context, portal *bridgev2.Port
 	return info, nil
 }
 
+func (tc *TelegramClient) wrapFullChannelInfo(ctx context.Context, portalID networkid.PortalID, fullChat *tg.MessagesChatFull) (*bridgev2.ChatInfo, error) {
+	info, mfm, err := tc.wrapFullChatInfo(ctx, portalID, fullChat)
+	if err != nil {
+		return nil, err
+	}
+	err = tc.fillChannelMembers(ctx, mfm, info.Members)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
+	}
+	return info, nil
+}
+
 func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
 	peerType, id, topicID, err := ids.ParsePortalID(portal.ID)
 	if err != nil {
@@ -765,15 +777,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 		if err != nil {
 			return nil, err
 		}
-		info, mfm, err := tc.wrapFullChatInfo(ctx, portal.ID, fullChat)
-		if err != nil {
-			return nil, err
-		}
-		err = tc.fillChannelMembers(ctx, mfm, info.Members)
-		if err != nil {
-			zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
-		}
-		return info, nil
+		return tc.wrapFullChannelInfo(ctx, portal.ID, fullChat)
 	default:
 		return nil, fmt.Errorf("unsupported peer type %s", peerType)
 	}
