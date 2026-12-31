@@ -194,6 +194,7 @@ func (tc *TelegramClient) getDialogs(ctx context.Context, req bin.Object) (tg.Mo
 }
 
 func (tc *TelegramClient) onDifferenceTooLong(ctx context.Context, date int) error {
+	tc.channelForum.Clear()
 	if tc.metadata.IsBot {
 		return nil
 	}
@@ -590,6 +591,9 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPee
 			return
 		})
 		if err != nil {
+			if tgerr.Is(err, "CHANNEL_FORUM_MISSING") {
+				tc.channelForum.Set(peer.ChannelID, false)
+			}
 			return fmt.Errorf("failed to get forum topics: %w", err)
 		}
 		var channel *tg.Channel
@@ -677,6 +681,7 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPee
 	}
 	if !syncedGeneral {
 		if err := tc.syncForumGeneralReadState(ctx, peer, floodWaitOpts...); tgerr.Is(err, "CHANNEL_FORUM_MISSING") {
+			tc.channelForum.Set(peer.ChannelID, false)
 			return err
 		} else if err != nil {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to sync forum #General read state")

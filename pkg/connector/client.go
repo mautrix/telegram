@@ -83,6 +83,11 @@ func resultToError(res bridgev2.EventHandlingResult) error {
 	return nil
 }
 
+type pendingWebPageMessage struct {
+	msg     *tg.Message
+	topicID int
+}
+
 type TelegramClient struct {
 	main              *TelegramConnector
 	ScopedStore       *store.ScopedStore
@@ -114,7 +119,7 @@ type TelegramClient struct {
 	reactionCapsStale         atomic.Bool
 
 	recentMessageRooms *exsync.RingBuffer[networkid.MessageID, networkid.PortalKey]
-	pendingWebPages    *exsync.RingBuffer[networkid.MessageID, *tg.Message]
+	pendingWebPages    *exsync.RingBuffer[networkid.MessageID, *pendingWebPageMessage]
 	chatMigrateSender  *exsync.Map[int64, bridgev2.EventSender]
 
 	telegramFmtParams *telegramfmt.FormatParams
@@ -141,6 +146,7 @@ type TelegramClient struct {
 	notifyDefaultsRetryAt time.Time
 
 	forbiddenSenderChecks *exsync.Map[string, time.Time]
+	channelForum          *exsync.Map[int64, bool]
 
 	takeoutLock        sync.Mutex
 	takeoutAccepted    *exsync.Event
@@ -219,10 +225,11 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		stickerPacksByID:   map[int64]*stickerPackCache{},
 
 		recentMessageRooms:    exsync.NewRingBuffer[networkid.MessageID, networkid.PortalKey](32),
-		pendingWebPages:       exsync.NewRingBuffer[networkid.MessageID, *tg.Message](32),
+		pendingWebPages:       exsync.NewRingBuffer[networkid.MessageID, *pendingWebPageMessage](32),
 		notifyDefaults:        map[uint32]*tg.PeerNotifySettings{},
 		chatMigrateSender:     exsync.NewMap[int64, bridgev2.EventSender](),
 		forbiddenSenderChecks: exsync.NewMap[string, time.Time](),
+		channelForum:          exsync.NewMap[int64, bool](),
 
 		clientInitialized: exsync.NewEvent(),
 		clientDone:        exsync.NewEvent(),
@@ -389,6 +396,7 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 }
 
 func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
+	tc.channelForum.Delete(channelID)
 	log := tc.userLogin.Log.With().Str("action", "resync channel after too long").Int64("channel_id", channelID).Logger()
 	ctx := log.WithContext(tc.clientCtx)
 	topics, err := tc.main.Store.Topic.GetAll(ctx, channelID)
@@ -581,6 +589,7 @@ func (tc *TelegramClient) updateRemoteProfile(ctx context.Context, self *tg.User
 }
 
 func (tc *TelegramClient) onConnected(self *tg.User) {
+	tc.channelForum.Clear()
 	log := tc.userLogin.Log
 	ctx := log.WithContext(tc.main.Bridge.BackgroundCtx)
 	ghost, err := tc.main.Bridge.GetGhostByID(ctx, tc.userID)
@@ -651,6 +660,7 @@ func (tc *TelegramClient) runInBackground(ctx context.Context) {
 		clear(tc.notifyDefaults)
 		tc.notifyDefaultsRetryAt = time.Time{}
 		tc.notifyDefaultsLock.Unlock()
+		tc.channelForum.Clear()
 		if !tc.metadata.IsBot {
 			for _, scope := range []tg.InputNotifyPeerClass{&tg.InputNotifyUsers{}, &tg.InputNotifyChats{}, &tg.InputNotifyBroadcasts{}} {
 				tc.getNotifyDefaults(ctx, scope)
