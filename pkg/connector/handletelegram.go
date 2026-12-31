@@ -380,7 +380,7 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 					accessHash = c.AccessHash
 				}
 				if _, _, err := tc.fetchFullChannelAndMigrate(ctx, channelPeer.ChannelID, accessHash); err != nil {
-					return fmt.Errorf("%w: %w", ErrChatInfoUnavailable, err)
+					log.Warn().Err(err).Msg("Failed to check supergroup migration before handling channel message")
 				}
 			}
 		}
