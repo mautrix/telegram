@@ -132,7 +132,7 @@ func (tc *TelegramClient) syncChats(ctx context.Context, takeoutID int64, onLogi
 		if updateLimit > 0 && len(dialogList) > updateLimit {
 			dialogList = dialogList[:updateLimit]
 		}
-		err = tc.handleDialogs(ctx, dialogList, dialogs, createLimit)
+		err = tc.handleDialogs(ctx, dialogList, dialogs, createLimit, onLogin)
 		if err != nil {
 			return fmt.Errorf("failed to handle dialogs: %w", err)
 		}
@@ -225,7 +225,7 @@ func (tc *TelegramClient) onDifferenceTooLong(ctx context.Context, date int) err
 			}
 		}
 		for _, dialog := range changedDialogs {
-			if err = tc.handleDialogs(ctx, []tg.DialogClass{dialog}, dialogs, -1); err != nil {
+			if err = tc.handleDialogs(ctx, []tg.DialogClass{dialog}, dialogs, -1, false); err != nil {
 				log.Err(err).Stringer("peer", dialog.Peer).Msg("Failed to resync dialog")
 			}
 		}
@@ -305,7 +305,7 @@ func (tc *TelegramClient) resetPinnedDialogs(ctx context.Context, dialogs []tg.D
 }
 
 func (tc *TelegramClient) handleDialogs(
-	ctx context.Context, dialogList []tg.DialogClass, meta tg.ModifiedMessagesDialogs, createLimit int,
+	ctx context.Context, dialogList []tg.DialogClass, meta tg.ModifiedMessagesDialogs, createLimit int, onLogin bool,
 ) error {
 	users := map[int64]tg.UserClass{}
 	for _, user := range meta.GetUsers() {
@@ -314,6 +314,17 @@ func (tc *TelegramClient) handleDialogs(
 	chats := map[int64]tg.ChatClass{}
 	for _, chat := range meta.GetChats() {
 		chats[chat.GetID()] = chat
+		if basicChat, ok := chat.(*tg.Chat); ok {
+			if channel, ok := basicChat.MigratedTo.(*tg.InputChannel); ok {
+				if err := tc.migrateChat(
+					ctx,
+					tc.makePortalKeyFromID(ids.PeerTypeChat, basicChat.ID, 0),
+					tc.makePortalKeyFromID(ids.PeerTypeChannel, channel.ChannelID, 0),
+				); err != nil {
+					return fmt.Errorf("failed to migrate chat from dialogs: %w", err)
+				}
+			}
+		}
 	}
 	messages := map[networkid.MessageID]tg.MessageClass{}
 	for _, message := range meta.GetMessages() {
@@ -324,7 +335,7 @@ func (tc *TelegramClient) handleDialogs(
 		var err error
 		switch dialog := d.(type) {
 		case *tg.Dialog:
-			err = tc.syncNormalDialog(ctx, dialog, createLimit < 0 || i < createLimit, users, chats, messages)
+			err = tc.syncNormalDialog(ctx, dialog, createLimit < 0 || i < createLimit, onLogin, users, chats, messages)
 		case *tg.DialogCommunity:
 			err = tc.syncCommunityDialog(ctx, dialog, chats)
 		//case *tg.DialogFolder:
@@ -360,7 +371,7 @@ func (tc *TelegramClient) checkDialogMigrated(ctx context.Context, dialog *tg.Di
 }
 
 func (tc *TelegramClient) syncNormalDialog(
-	ctx context.Context, dialog *tg.Dialog, allowCreate bool,
+	ctx context.Context, dialog *tg.Dialog, allowCreate, onLogin bool,
 	users map[int64]tg.UserClass,
 	chats map[int64]tg.ChatClass,
 	messages map[networkid.MessageID]tg.MessageClass,
@@ -379,6 +390,21 @@ func (tc *TelegramClient) syncNormalDialog(
 	}
 
 	portalKey := tc.makePortalKeyFromPeer(dialog.GetPeer(), 0)
+	var fullChannel *tg.MessagesChatFull
+	if peer, ok := dialog.Peer.(*tg.PeerChannel); ok && allowCreate && !onLogin {
+		if channel, ok := chats[peer.ChannelID].(*tg.Channel); ok && channel.Megagroup {
+			existingPortal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey)
+			if err != nil {
+				return err
+			} else if existingPortal == nil || existingPortal.MXID == "" {
+				fullChannel, _, err = tc.fetchFullChannelAndMigrate(ctx, channel.ID, channel.AccessHash)
+				if err != nil {
+					log.Warn().Err(err).Msg("Not syncing portal because full channel info is unavailable")
+					return nil
+				}
+			}
+		}
+	}
 	portal, err := tc.main.Bridge.GetPortalByKey(ctx, portalKey)
 	if err != nil {
 		return err
@@ -433,7 +459,11 @@ func (tc *TelegramClient) syncNormalDialog(
 		switch channel := chats[peer.ChannelID].(type) {
 		case *tg.Channel:
 			var mfm *memberFetchMeta
-			chatInfo, mfm, err = tc.wrapChatInfo(portal.ID, channel)
+			if fullChannel != nil {
+				chatInfo, mfm, err = tc.wrapFullChatInfo(ctx, portal.ID, fullChannel)
+			} else {
+				chatInfo, mfm, err = tc.wrapChatInfo(portal.ID, channel)
+			}
 			if err != nil {
 				log.Warn().Err(err).Msg("Failed to wrap channel info")
 				return nil

@@ -174,6 +174,25 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 	if err != nil {
 		return err
 	}
+	var fullChat *tg.MessagesChatFull
+	if (existingPortal == nil || existingPortal.MXID == "") && channel != nil && channel.Megagroup {
+		var reidResult bridgev2.ReIDResult
+		fullChat, reidResult, err = tc.fetchFullChannelAndMigrate(ctx, channel.ID, channel.AccessHash)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrChatInfoUnavailable, err)
+		}
+		if reidResult == bridgev2.ReIDResultSourceReIDd ||
+			reidResult == bridgev2.ReIDResultTargetDeletedAndSourceReIDd ||
+			reidResult == bridgev2.ReIDResultSourceTombstonedIntoTarget {
+			if !channel.Forum {
+				return nil
+			}
+			existingPortal, err = tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
@@ -184,15 +203,18 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 			},
 		},
 		GetChatInfoFunc: func(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
-			var chatInfoClass tg.ChatClass
-			if channel != nil {
-				chatInfoClass = channel
+			var chatInfo *bridgev2.ChatInfo
+			var mfm *memberFetchMeta
+			var err error
+			if fullChat != nil {
+				chatInfo, mfm, err = tc.wrapFullChatInfo(ctx, portal.ID, fullChat)
+			} else if channel != nil {
+				chatInfo, mfm, err = tc.wrapChatInfo(portal.ID, channel)
 			} else if community != nil {
-				chatInfoClass = community
+				chatInfo, mfm, err = tc.wrapChatInfo(portal.ID, community)
 			} else {
 				return nil, nil
 			}
-			chatInfo, mfm, err := tc.wrapChatInfo(portal.ID, chatInfoClass)
 			if err == nil && portal.MXID == "" {
 				err = tc.fillChannelMembers(ctx, mfm, chatInfo.Members)
 			}
@@ -299,6 +321,9 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 	switch msg := update.GetMessage().(type) {
 	case *tg.Message:
 		var isBroadcastChannel bool
+		var migratedChannelID int64
+		var migratedChatID int64
+		createPortal := true
 		switch peer := msg.PeerID.(type) {
 		case *tg.PeerChannel:
 			log = log.With().Int64("channel_id", peer.ChannelID).Logger()
@@ -310,9 +335,19 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 			}
 		case *tg.PeerChat:
 			log = log.With().Int64("chat_id", peer.ChatID).Logger()
-			if c, ok := entities.Chats[peer.ChatID]; ok && c.Left {
-				log.Debug().Msg("Received message in left chat, ignoring")
-				return nil
+			if c, ok := entities.Chats[peer.ChatID]; ok {
+				if migratedTo, ok := c.GetMigratedTo(); ok {
+					if inputChannel, ok := migratedTo.(*tg.InputChannel); ok {
+						migratedChannelID = inputChannel.ChannelID
+						migratedChatID = peer.ChatID
+					}
+					createPortal = false
+				} else if c.Left {
+					log.Debug().Msg("Received message in left chat, ignoring")
+					return nil
+				} else if c.Deactivated {
+					createPortal = false
+				}
 			}
 		}
 
@@ -327,6 +362,28 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 		topicID := tc.getTopicID(ctx, msg.PeerID, msg.ReplyTo)
 		portalKey := tc.makePortalKeyFromPeer(msg.PeerID, topicID)
 		msgID := ids.GetMessageIDFromMessage(msg)
+		if migratedChannelID != 0 {
+			existingChat, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey)
+			if err != nil {
+				return err
+			} else if existingChat == nil || existingChat.MXID == "" {
+				portalKey = tc.makePortalKeyFromID(ids.PeerTypeChannel, migratedChannelID, 0)
+				msgID = networkid.MessageID(fmt.Sprintf("migrated:%d:%d", migratedChatID, msg.ID))
+			}
+		} else if channelPeer, ok := msg.PeerID.(*tg.PeerChannel); ok && !isBroadcastChannel && topicID == 0 {
+			existingPortal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey)
+			if err != nil {
+				return err
+			} else if existingPortal == nil || existingPortal.MXID == "" {
+				var accessHash int64
+				if c, ok := entities.Channels[channelPeer.ChannelID]; ok {
+					accessHash = c.AccessHash
+				}
+				if _, _, err := tc.fetchFullChannelAndMigrate(ctx, channelPeer.ChannelID, accessHash); err != nil {
+					log.Warn().Err(err).Msg("Failed to check supergroup migration before handling channel message")
+				}
+			}
+		}
 		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[*tg.Message]{
 			EventMeta: simplevent.EventMeta{
 				Type: bridgev2.RemoteEventMessage,
@@ -340,7 +397,7 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 				},
 				Sender:       sender,
 				PortalKey:    portalKey,
-				CreatePortal: true,
+				CreatePortal: createPortal,
 				Timestamp:    time.Unix(int64(msg.Date), 0),
 				StreamOrder:  int64(msg.GetID()),
 			},
@@ -360,6 +417,14 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 		}
 		return nil
 	case *tg.MessageService:
+		if chatPeer, ok := msg.PeerID.(*tg.PeerChat); ok {
+			if _, isCreate := msg.Action.(*tg.MessageActionChatCreate); isCreate {
+				if c, ok := entities.Chats[chatPeer.ChatID]; ok && (c.Deactivated || c.MigratedTo != nil) {
+					log.Debug().Int64("chat_id", chatPeer.ChatID).Msg("Ignoring chat create service message for migrated chat")
+					return nil
+				}
+			}
+		}
 		err := tc.handleServiceMessage(ctx, msg)
 		tc.recentMessageRooms.Push(ids.GetMessageIDFromMessage(msg), tc.makePortalKeyFromPeer(msg.PeerID, tc.getTopicID(ctx, msg.PeerID, msg.ReplyTo)))
 		return err
@@ -697,9 +762,54 @@ func withGiftMessage(body string, message tg.TextWithEntities) string {
 	return body + "\n\n" + message.Text
 }
 
+func (tc *TelegramClient) fetchFullChannelAndMigrate(ctx context.Context, channelID, accessHash int64) (*tg.MessagesChatFull, bridgev2.ReIDResult, error) {
+	if accessHash == 0 {
+		var err error
+		accessHash, err = tc.ScopedStore.GetAccessHash(ctx, ids.PeerTypeChannel, channelID)
+		if err != nil {
+			return nil, bridgev2.ReIDResultError, fmt.Errorf("failed to get channel access hash: %w", err)
+		}
+	}
+	fullChat, err := APICallWithUpdates(ctx, tc, func() (*tg.MessagesChatFull, error) {
+		return tc.client.API().ChannelsGetFullChannel(ctx, &tg.InputChannel{
+			ChannelID:  channelID,
+			AccessHash: accessHash,
+		})
+	})
+	if err != nil {
+		return nil, bridgev2.ReIDResultError, err
+	}
+	var reidResult bridgev2.ReIDResult
+	if fullChannel, ok := fullChat.FullChat.(*tg.ChannelFull); ok && fullChannel.MigratedFromChatID != 0 {
+		oldPortalKey := tc.makePortalKeyFromID(ids.PeerTypeChat, fullChannel.MigratedFromChatID, 0)
+		newPortalKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0)
+		reidResult, err = tc.migrateChatWithFullInfo(ctx, oldPortalKey, newPortalKey, fullChat)
+		if err != nil {
+			return nil, bridgev2.ReIDResultError, fmt.Errorf("failed to migrate chat from full channel info: %w", err)
+		}
+	}
+	return fullChat, reidResult, nil
+}
+
 func (tc *TelegramClient) migrateChat(ctx context.Context, oldPortalKey, newPortalKey networkid.PortalKey) error {
+	_, err := tc.migrateChatWithFullInfo(ctx, oldPortalKey, newPortalKey, nil)
+	return err
+}
+
+func (tc *TelegramClient) migrateChatWithFullInfo(
+	ctx context.Context,
+	oldPortalKey, newPortalKey networkid.PortalKey,
+	fullChat *tg.MessagesChatFull,
+) (bridgev2.ReIDResult, error) {
+	oldPortal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, oldPortalKey)
+	if err != nil {
+		return bridgev2.ReIDResultError, fmt.Errorf("failed to get old portal for chat migration: %w", err)
+	} else if oldPortal == nil {
+		return bridgev2.ReIDResultNoOp, nil
+	}
+
 	if affected, err := tc.main.Store.NamespaceMigratedMessages(ctx, tc.main.Bridge.ID, oldPortalKey); err != nil {
-		return fmt.Errorf("failed to namespace pre-migration messages: %w", err)
+		return bridgev2.ReIDResultError, fmt.Errorf("failed to namespace pre-migration messages: %w", err)
 	} else if affected > 0 {
 		zerolog.Ctx(ctx).Debug().
 			Stringer("old_portal_key", oldPortalKey).
@@ -708,51 +818,75 @@ func (tc *TelegramClient) migrateChat(ctx context.Context, oldPortalKey, newPort
 			Msg("Namespaced messages from pre-migration minigroup")
 	}
 
-	if tc.main.Config.AlwaysTombstoneOnSupergroupMigration {
+	getInfo := func(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+		if fullChat != nil {
+			return tc.wrapFullChannelInfo(ctx, portal.ID, fullChat)
+		}
+		return tc.GetChatInfo(ctx, portal)
+	}
+
+	if tc.main.Config.AlwaysTombstoneOnSupergroupMigration && oldPortal.MXID != "" {
 		newPortal, err := tc.main.Bridge.GetPortalByKey(ctx, newPortalKey)
 		if err != nil {
-			return fmt.Errorf("failed to get new portal for chat migration: %w", err)
+			return bridgev2.ReIDResultError, fmt.Errorf("failed to get new portal for chat migration: %w", err)
 		}
-		info, err := tc.GetChatInfo(ctx, newPortal)
+		info, err := getInfo(ctx, newPortal)
 		if err != nil {
-			return fmt.Errorf("failed to get chat info for new portal: %w", err)
+			return bridgev2.ReIDResultError, fmt.Errorf("failed to get chat info for new portal: %w", err)
 		}
 		err = newPortal.CreateMatrixRoom(ctx, tc.userLogin, info)
 		if err != nil {
-			return fmt.Errorf("failed to create Matrix room for new portal: %w", err)
+			return bridgev2.ReIDResultError, fmt.Errorf("failed to create Matrix room for new portal: %w", err)
 		}
 	}
 
-	result, portal, err := tc.main.Bridge.ReIDPortal(ctx, oldPortalKey, newPortalKey)
+	result, _, err := tc.main.Bridge.ReIDPortal(ctx, oldPortalKey, newPortalKey)
 	if err != nil {
-		return fmt.Errorf("failed to re-ID portal: %w", err)
+		return bridgev2.ReIDResultError, fmt.Errorf("failed to re-ID portal: %w", err)
 	} else if result == bridgev2.ReIDResultSourceReIDd || result == bridgev2.ReIDResultTargetDeletedAndSourceReIDd {
 		// If the source portal is re-ID'd, we need to sync metadata and participants.
 		// If the source is deleted, then it doesn't matter, any existing target will already be correct
-		info, err := tc.GetChatInfo(ctx, portal)
-		if err != nil {
-			zerolog.Ctx(ctx).Err(err).Msg("Failed to get chat info after re-ID")
-			if tgerr.Is(err, tg.ErrChannelPrivate) {
-				go func() {
-					select {
-					case <-time.After(5 * time.Second):
-					case <-ctx.Done():
-						return
+		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventChatResync,
+				PortalKey: newPortalKey,
+				LogContext: func(c zerolog.Context) zerolog.Context {
+					return c.Str("tg_event", "migrateChat")
+				},
+			},
+			GetChatInfoFunc: func(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+				info, err := getInfo(ctx, portal)
+				if err != nil {
+					if tgerr.Is(err, tg.ErrChannelPrivate) {
+						go func() {
+							select {
+							case <-time.After(5 * time.Second):
+							case <-tc.clientCtx.Done():
+								return
+							}
+							tc.userLogin.Log.Debug().Stringer("portal_key", newPortalKey).Msg("Retrying GetChatInfo after re-ID")
+							tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
+								EventMeta: simplevent.EventMeta{
+									Type:      bridgev2.RemoteEventChatResync,
+									PortalKey: newPortalKey,
+									LogContext: func(c zerolog.Context) zerolog.Context {
+										return c.Str("tg_event", "migrateChatRetry")
+									},
+								},
+								GetChatInfoFunc: tc.GetChatInfo,
+							})
+						}()
 					}
-					zerolog.Ctx(ctx).Debug().Msg("Retrying GetChatInfo after re-ID")
-					info, err := tc.GetChatInfo(ctx, portal)
-					if err != nil {
-						zerolog.Ctx(ctx).Err(err).Msg("Failed to get chat info after re-ID retry")
-					} else {
-						portal.UpdateInfo(ctx, info, tc.userLogin, nil, time.Time{})
-					}
-				}()
-			}
-		} else {
-			portal.UpdateInfo(ctx, info, tc.userLogin, nil, time.Time{})
+					return nil, err
+				}
+				return info, nil
+			},
+		})
+		if err = resultToError(res); err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to queue chat resync after re-ID")
 		}
 	}
-	return nil
+	return result, nil
 }
 
 type baseTGMessage interface {
@@ -1051,7 +1185,20 @@ func (tc *TelegramClient) onEntities(ctx context.Context, users []tg.UserClass, 
 	}
 	for chatID, chat := range tg.ChatClassArray(chats).ChatToMap() {
 		zerolog.Ctx(ctx).Trace().Stringer("chat", chat).Msg("Raw chat info in update")
-		if chat.GetLeft() {
+		if migratedTo, ok := chat.GetMigratedTo(); ok {
+			if inputChannel, ok := migratedTo.(*tg.InputChannel); ok {
+				if err := tc.migrateChat(
+					ctx,
+					tc.makePortalKeyFromID(ids.PeerTypeChat, chatID, 0),
+					tc.makePortalKeyFromID(ids.PeerTypeChannel, inputChannel.ChannelID, 0),
+				); err != nil {
+					zerolog.Ctx(ctx).Err(err).
+						Int64("chat_id", chatID).
+						Int64("channel_id", inputChannel.ChannelID).
+						Msg("Failed to migrate chat from entity update")
+				}
+			}
+		} else if chat.GetLeft() {
 			// TODO don't ignore errors
 			tc.selfLeaveChat(ctx, tc.makePortalKeyFromID(ids.PeerTypeChat, chatID, 0), fmt.Errorf("left flag in entity update"))
 		}
