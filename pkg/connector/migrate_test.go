@@ -789,3 +789,87 @@ func TestSupergroupMigration_ConcurrentUpdateChannelAndMigrateTo(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	assertMigrationPreservedRoom(t, env)
 }
+
+func TestSupergroupMigration_EntitiesWithTrailingPeerChatMessages(t *testing.T) {
+	var env *migrateTestEnv
+	env = setupMigrateTestEnv(t, 100*time.Millisecond, func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
+		return defaultMigratedAPIHandler(t, env.oldChatID, env.newChanID, env.accessHash, env.selfUserID)(ctx, input, output)
+	})
+
+	ch := newTestMegagroup(env.newChanID, env.accessHash, "Detof <> Toucan")
+	oldChat := &tg.Chat{
+		ID:          env.oldChatID,
+		Title:       "Detof <> Toucan",
+		Photo:       &tg.ChatPhotoEmpty{},
+		Deactivated: true,
+	}
+	oldChat.SetMigratedTo(&tg.InputChannel{ChannelID: env.newChanID, AccessHash: env.accessHash})
+
+	// gotd runs OnEntities before dispatching the batch's updates (e.g. getDifference after downtime).
+	require.NoError(t, env.tc.onEntities(env.ctx, nil, []tg.ChatClass{oldChat, ch}))
+
+	ents := tg.Entities{
+		Chats:    map[int64]*tg.Chat{env.oldChatID: oldChat},
+		Channels: map[int64]*tg.Channel{env.newChanID: ch},
+	}
+
+	// Trailing pre-migration PeerChat messages from the same batch, plus a duplicate delivery of msg #6.
+	for _, spec := range []struct {
+		id   int
+		body string
+	}{
+		{6, "Last basic-group message 1"},
+		{6, "Last basic-group message 1"},
+		{7, "Last basic-group message 2"},
+	} {
+		msg := &tg.Message{
+			ID:      spec.id,
+			PeerID:  &tg.PeerChat{ChatID: env.oldChatID},
+			Date:    int(time.Now().Unix()),
+			Message: spec.body,
+		}
+		msg.SetFromID(&tg.PeerUser{UserID: 5060319436})
+		require.NoError(t, env.tc.onUpdateNewMessage(env.ctx, ents, &tg.UpdateNewMessage{Message: msg}))
+	}
+
+	migrateToMsg := &tg.MessageService{
+		ID:     8,
+		PeerID: &tg.PeerChat{ChatID: env.oldChatID},
+		Date:   int(time.Now().Unix()),
+		Action: &tg.MessageActionChatMigrateTo{ChannelID: env.newChanID},
+	}
+	migrateToMsg.SetFromID(&tg.PeerUser{UserID: 5060319436})
+	require.NoError(t, env.tc.onUpdateNewMessage(env.ctx, ents, &tg.UpdateNewMessage{Message: migrateToMsg}))
+
+	waitForCondition(t, 2*time.Second, func() bool {
+		env.fm.mu.Lock()
+		defer env.fm.mu.Unlock()
+		for _, m := range env.fm.sentMessages[env.oldRoomID] {
+			if m.Body == "Last basic-group message 2" {
+				return true
+			}
+		}
+		return len(env.fm.createdRooms) > 0
+	}, "trailing pre-migration messages in preserved room")
+
+	time.Sleep(50 * time.Millisecond)
+
+	env.fm.mu.Lock()
+	var bodies []string
+	for _, m := range env.fm.sentMessages[env.oldRoomID] {
+		bodies = append(bodies, m.Body)
+	}
+	created := append([]id.RoomID(nil), env.fm.createdRooms...)
+	deleted := append([]id.RoomID(nil), env.fm.deletedRooms...)
+	env.fm.mu.Unlock()
+
+	assert.Empty(t, created, "trailing PeerChat messages must not create a duplicate basic-group room")
+	assert.Empty(t, deleted, "must not delete preserved room")
+	assert.Equal(t, []string{"Last basic-group message 1", "Last basic-group message 2"}, bodies, "trailing messages must be bridged once into the preserved room")
+
+	newKey := env.tc.makePortalKeyFromID(ids.PeerTypeChannel, env.newChanID, 0)
+	var count int
+	err := env.br.DB.QueryRow(env.ctx, "SELECT COUNT(*) FROM message WHERE room_id=? AND id LIKE 'migrated:%'", string(newKey.ID)).Scan(&count)
+	require.NoError(t, err)
+	assert.Equal(t, 7, count, "all 5 earlier + 2 trailing pre-migration messages must be namespaced on the migrated portal")
+}

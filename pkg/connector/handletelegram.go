@@ -321,6 +321,9 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 	switch msg := update.GetMessage().(type) {
 	case *tg.Message:
 		var isBroadcastChannel bool
+		var migratedChannelID int64
+		var migratedChatID int64
+		createPortal := true
 		switch peer := msg.PeerID.(type) {
 		case *tg.PeerChannel:
 			log = log.With().Int64("channel_id", peer.ChannelID).Logger()
@@ -332,9 +335,19 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 			}
 		case *tg.PeerChat:
 			log = log.With().Int64("chat_id", peer.ChatID).Logger()
-			if c, ok := entities.Chats[peer.ChatID]; ok && c.Left {
-				log.Debug().Msg("Received message in left chat, ignoring")
-				return nil
+			if c, ok := entities.Chats[peer.ChatID]; ok {
+				if migratedTo, ok := c.GetMigratedTo(); ok {
+					if inputChannel, ok := migratedTo.(*tg.InputChannel); ok {
+						migratedChannelID = inputChannel.ChannelID
+						migratedChatID = peer.ChatID
+					}
+					createPortal = false
+				} else if c.Left {
+					log.Debug().Msg("Received message in left chat, ignoring")
+					return nil
+				} else if c.Deactivated {
+					createPortal = false
+				}
 			}
 		}
 
@@ -348,7 +361,16 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 
 		topicID := tc.getTopicID(ctx, msg.PeerID, msg.ReplyTo)
 		portalKey := tc.makePortalKeyFromPeer(msg.PeerID, topicID)
-		if channelPeer, ok := msg.PeerID.(*tg.PeerChannel); ok && !isBroadcastChannel && topicID == 0 {
+		msgID := ids.GetMessageIDFromMessage(msg)
+		if migratedChannelID != 0 {
+			existingChat, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey)
+			if err != nil {
+				return err
+			} else if existingChat == nil || existingChat.MXID == "" {
+				portalKey = tc.makePortalKeyFromID(ids.PeerTypeChannel, migratedChannelID, 0)
+				msgID = networkid.MessageID(fmt.Sprintf("migrated:%d:%d", migratedChatID, msg.ID))
+			}
+		} else if channelPeer, ok := msg.PeerID.(*tg.PeerChannel); ok && !isBroadcastChannel && topicID == 0 {
 			existingPortal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey)
 			if err != nil {
 				return err
@@ -362,7 +384,6 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 				}
 			}
 		}
-		msgID := ids.GetMessageIDFromMessage(msg)
 		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[*tg.Message]{
 			EventMeta: simplevent.EventMeta{
 				Type: bridgev2.RemoteEventMessage,
@@ -376,7 +397,7 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 				},
 				Sender:       sender,
 				PortalKey:    portalKey,
-				CreatePortal: true,
+				CreatePortal: createPortal,
 				Timestamp:    time.Unix(int64(msg.Date), 0),
 				StreamOrder:  int64(msg.GetID()),
 			},
@@ -396,6 +417,14 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 		}
 		return nil
 	case *tg.MessageService:
+		if chatPeer, ok := msg.PeerID.(*tg.PeerChat); ok {
+			if _, isCreate := msg.Action.(*tg.MessageActionChatCreate); isCreate {
+				if c, ok := entities.Chats[chatPeer.ChatID]; ok && (c.Deactivated || c.MigratedTo != nil) {
+					log.Debug().Int64("chat_id", chatPeer.ChatID).Msg("Ignoring chat create service message for migrated chat")
+					return nil
+				}
+			}
+		}
 		err := tc.handleServiceMessage(ctx, msg)
 		tc.recentMessageRooms.Push(ids.GetMessageIDFromMessage(msg), tc.makePortalKeyFromPeer(msg.PeerID, tc.getTopicID(ctx, msg.PeerID, msg.ReplyTo)))
 		return err
@@ -1169,7 +1198,10 @@ func (tc *TelegramClient) onEntities(ctx context.Context, users []tg.UserClass, 
 					tc.makePortalKeyFromID(ids.PeerTypeChat, chatID, 0),
 					tc.makePortalKeyFromID(ids.PeerTypeChannel, inputChannel.ChannelID, 0),
 				); err != nil {
-					return err
+					zerolog.Ctx(ctx).Err(err).
+						Int64("chat_id", chatID).
+						Int64("channel_id", inputChannel.ChannelID).
+						Msg("Failed to migrate chat from entity update")
 				}
 			}
 		} else if chat.GetLeft() {
