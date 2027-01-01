@@ -56,34 +56,7 @@ type IGetMessages interface {
 	GetMessages() []int
 }
 
-func (tc *TelegramClient) selfLeaveChat(ctx context.Context, portalKey networkid.PortalKey, reason error) error {
-	peerType, id, _, err := ids.ParsePortalID(portalKey.ID)
-	if err != nil {
-		return err
-	}
-	if peerType == ids.PeerTypeChannel {
-		tc.updatesManager.RemoveChannel(id, reason)
-		topics, err := tc.main.Store.Topic.GetAll(context.WithoutCancel(ctx), id)
-		if err != nil {
-			return err
-		}
-		for _, topicID := range topics {
-			res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatDelete{
-				EventMeta: simplevent.EventMeta{
-					Type:      bridgev2.RemoteEventChatDelete,
-					PortalKey: tc.makePortalKeyFromID(peerType, id, topicID),
-					Sender:    tc.mySender(),
-					LogContext: func(c zerolog.Context) zerolog.Context {
-						return c.AnErr("self_leave_reason", reason)
-					},
-				},
-				OnlyForMe: true,
-			})
-			if err = resultToError(res); err != nil {
-				return err
-			}
-		}
-	}
+func (tc *TelegramClient) queueSelfLeaveDelete(portalKey networkid.PortalKey, reason error, children bool) error {
 	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatDelete{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventChatDelete,
@@ -94,28 +67,92 @@ func (tc *TelegramClient) selfLeaveChat(ctx context.Context, portalKey networkid
 			},
 		},
 		OnlyForMe: true,
+		Children:  children,
 	})
-	if err = resultToError(res); err != nil {
+	return resultToError(res)
+}
+
+func (tc *TelegramClient) selfLeaveChat(ctx context.Context, portalKey networkid.PortalKey, reason error) error {
+	peerType, id, _, err := ids.ParsePortalID(portalKey.ID)
+	if err != nil {
 		return err
 	}
 	if peerType == ids.PeerTypeChannel {
-		// This is a no-op if there's no space portal
-		res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatDelete{
-			EventMeta: simplevent.EventMeta{
-				Type:      bridgev2.RemoteEventChatDelete,
-				PortalKey: tc.makePortalKeyFromID(peerType, id, ids.TopicIDSpaceRoom),
-				Sender:    tc.mySender(),
-				LogContext: func(c zerolog.Context) zerolog.Context {
-					return c.AnErr("self_leave_reason", reason)
-				},
-			},
-			OnlyForMe: true,
-		})
-		if err = resultToError(res); err != nil {
+		tc.updatesManager.RemoveChannel(id, reason)
+		noCancelCtx := context.WithoutCancel(ctx)
+		spacePortalKey := tc.makePortalKeyFromID(peerType, id, ids.TopicIDSpaceRoom)
+		spacePortal, err := tc.main.Bridge.GetExistingPortalByKey(noCancelCtx, spacePortalKey)
+		if err != nil {
 			return err
 		}
+		deleteViaSpace := spacePortal != nil
+		if deleteViaSpace && spacePortal.Receiver == "" {
+			ups, err := tc.main.Bridge.DB.UserPortal.GetAllInPortal(noCancelCtx, spacePortalKey)
+			if err != nil {
+				return err
+			}
+			for _, up := range ups {
+				if up.LoginID != tc.userLogin.ID {
+					deleteViaSpace = false
+					break
+				}
+			}
+		}
+		if deleteViaSpace {
+			if err = tc.queueSelfLeaveDelete(spacePortalKey, reason, true); err != nil {
+				return err
+			}
+		}
+		topics, err := tc.main.Store.Topic.GetAll(noCancelCtx, id)
+		if err != nil {
+			return err
+		}
+		for _, topicID := range topics {
+			topicPortalKey := tc.makePortalKeyFromID(peerType, id, topicID)
+			if deleteViaSpace {
+				topicPortal, err := tc.main.Bridge.GetExistingPortalByKey(noCancelCtx, topicPortalKey)
+				if err != nil {
+					return err
+				}
+				if topicPortal == nil || topicPortal.ParentKey == spacePortalKey {
+					continue
+				}
+			}
+			if err = tc.queueSelfLeaveDelete(topicPortalKey, reason, false); err != nil {
+				return err
+			}
+		}
+		if deleteViaSpace {
+			generalPortalKey := tc.makePortalKeyFromID(peerType, id, 0)
+			keys := []networkid.PortalKey{portalKey}
+			if generalPortalKey != portalKey {
+				keys = append(keys, generalPortalKey)
+			}
+			for _, key := range keys {
+				if key == spacePortalKey {
+					continue
+				}
+				p, err := tc.main.Bridge.GetExistingPortalByKey(noCancelCtx, key)
+				if err != nil {
+					return err
+				}
+				if p != nil && p.ParentKey != spacePortalKey {
+					if err = tc.queueSelfLeaveDelete(key, reason, false); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		if err = tc.queueSelfLeaveDelete(portalKey, reason, false); err != nil {
+			return err
+		}
+		if spacePortal != nil {
+			return tc.queueSelfLeaveDelete(spacePortalKey, reason, false)
+		}
+		return nil
 	}
-	return nil
+	return tc.queueSelfLeaveDelete(portalKey, reason, false)
 }
 
 func (tc *TelegramClient) onNotChannelMember(ctx context.Context, channelID int64) error {
