@@ -70,6 +70,7 @@ func init() {
 		"tg-logged-out":         "You were logged out of Telegram. Relogin to continue using the bridge.",
 		"tg-not-logged-in":      "You're not logged into Telegram. Relogin to continue using the bridge.",
 		"tg-user-deactivated":   "Your Telegram account was deleted or banned.",
+		"tg-sim-bind-required":  "Your Telegram session is temporarily restricted until you verify your SIM card in the official Telegram app.",
 	})
 }
 
@@ -130,6 +131,11 @@ type TelegramClient struct {
 
 	dcTransferLock sync.Mutex
 	checkingAuth   atomic.Bool
+
+	simBindRestricted atomic.Bool
+	checkingSimBind   atomic.Bool
+	simBindLastCheck  atomic.Int64
+	simBindCtx        atomic.Pointer[context.Context]
 
 	fetchMessagesSema *semaphore.Weighted
 
@@ -261,6 +267,7 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		OnTransfer:           client.onTransfer,
 		PingCallback:         client.onPing,
 		OnAuthError:          client.onAuthError,
+		OnSimBindRequired:    client.onSimBindRequired,
 		PingTimeout:          time.Duration(tc.Config.Ping.TimeoutSeconds) * time.Second,
 		PingInterval:         time.Duration(tc.Config.Ping.IntervalSeconds) * time.Second,
 		Device:               tc.deviceConfig(),
@@ -474,6 +481,15 @@ func (tc *TelegramClient) sendBadCredentialsOrUnknownError(err error) {
 			Error:      "tg-not-logged-in",
 			UserAction: status.UserActionRelogin,
 		})
+	} else if auth.IsSimBindRequired(err) {
+		tc.userLogin.BridgeState.Send(status.BridgeState{
+			StateEvent: status.StateBadCredentials,
+			Error:      simBindRequired,
+			UserAction: status.UserActionOpenNative,
+			Info: map[string]any{
+				"go_error": err.Error(),
+			},
+		})
 	} else if auth.IsUnauthorized(err) {
 		errorCode := status.BridgeStateErrorCode("tg-logged-out")
 		if tgerr.Is(err, "USER_DEACTIVATED", "USER_DEACTIVATED_BAN") {
@@ -518,6 +534,8 @@ func (tc *TelegramClient) checkAuthAfterPing(clientCtx context.Context) {
 	me, err := tc.client.Self(ctx)
 	if clientCtx != nil && clientCtx.Err() != nil {
 		return
+	} else if auth.IsSimBindRequired(err) {
+		tc.onSimBindRequired(err)
 	} else if auth.IsUnauthorized(err) {
 		tc.onAuthError(err)
 	} else if errors.Is(err, syscall.EPIPE) ||
@@ -592,8 +610,113 @@ func (tc *TelegramClient) onConnected(self *tg.User) {
 		ghost.UpdateInfo(ctx, wrapped)
 	}
 
+	wasRestricted := tc.simBindRestricted.Swap(false)
 	tc.updateRemoteProfile(ctx, self, ghost)
 	tc.userLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+	if wasRestricted && !tc.metadata.DialogSyncComplete && !tc.main.Config.Takeout.DialogSync && !tc.metadata.IsBot {
+		if ctxPtr := tc.simBindCtx.Load(); ctxPtr != nil && (*ctxPtr).Err() == nil {
+			clientCtx := *ctxPtr
+			go func() {
+				if err := tc.syncChats(log.WithContext(clientCtx), 0, false, false); err != nil {
+					log.Err(err).Msg("Failed to resume chat sync after SIM binding restriction cleared")
+				}
+			}()
+		}
+	}
+}
+
+func extractSimBindState(u tg.UpdatesClass) (state tg.AccountSimBindState, ok bool) {
+	switch u := u.(type) {
+	case *tg.UpdateShort:
+		if upd, matched := u.Update.(*tg.UpdateSimBindState); matched {
+			return upd.State, true
+		}
+	case *tg.Updates:
+		for _, upd := range u.Updates {
+			if sb, matched := upd.(*tg.UpdateSimBindState); matched {
+				state, ok = sb.State, true
+			}
+		}
+	case *tg.UpdatesCombined:
+		for _, upd := range u.Updates {
+			if sb, matched := upd.(*tg.UpdateSimBindState); matched {
+				state, ok = sb.State, true
+			}
+		}
+	}
+	return state, ok
+}
+
+func (tc *TelegramClient) onSimBindRequired(err error) {
+	if tc.simBindRestricted.Load() && tc.userLogin.BridgeState.GetPrevUnsent().Error == simBindRequired {
+		return
+	}
+	ctxPtr := tc.simBindCtx.Load()
+	if ctxPtr == nil || (*ctxPtr).Err() != nil {
+		return
+	}
+	clientCtx := *ctxPtr
+	now := time.Now().Unix()
+	if now-tc.simBindLastCheck.Load() < 10 {
+		return
+	}
+	if !tc.checkingSimBind.CompareAndSwap(false, true) {
+		return
+	}
+	tc.simBindLastCheck.Store(now)
+	go tc.confirmSimBindState(clientCtx, err)
+}
+
+func (tc *TelegramClient) confirmSimBindState(clientCtx context.Context, triggerErr error) {
+	defer tc.checkingSimBind.Store(false)
+	ctx, cancel := context.WithTimeout(tc.userLogin.Log.WithContext(clientCtx), 30*time.Second)
+	defer cancel()
+
+	res, err := tc.client.API().AccountGetSimBindState(ctx)
+	if clientCtx.Err() != nil {
+		return
+	}
+	if err != nil {
+		tc.userLogin.Log.Warn().Err(err).Msg("Failed to fetch SIM bind state after SIM_BIND_REQUIRED")
+		tc.markSimBindRestricted(triggerErr)
+		return
+	}
+	if state, ok := extractSimBindState(res); ok {
+		tc.applySimBindState(state, triggerErr)
+		return
+	}
+	tc.markSimBindRestricted(triggerErr)
+}
+
+func (tc *TelegramClient) markSimBindRestricted(triggerErr error) {
+	prev := tc.simBindRestricted.Swap(true)
+	if prev && tc.userLogin.BridgeState.GetPrevUnsent().Error == simBindRequired {
+		return
+	}
+	bs := status.BridgeState{
+		StateEvent: status.StateBadCredentials,
+		Error:      simBindRequired,
+		UserAction: status.UserActionOpenNative,
+	}
+	if triggerErr != nil {
+		bs.Info = map[string]any{
+			"go_error": triggerErr.Error(),
+		}
+	}
+	tc.userLogin.BridgeState.Send(bs)
+}
+
+func (tc *TelegramClient) applySimBindState(state tg.AccountSimBindState, triggerErr error) {
+	if state.Restricted {
+		tc.markSimBindRestricted(triggerErr)
+		return
+	}
+	if tc.simBindRestricted.Load() || tc.userLogin.BridgeState.GetPrevUnsent().Error == simBindRequired {
+		tc.userLogin.Log.Info().Msg("Telegram SIM binding restriction cleared")
+		if ctxPtr := tc.simBindCtx.Load(); ctxPtr != nil && (*ctxPtr).Err() == nil && tc.checkingAuth.CompareAndSwap(false, true) {
+			go tc.checkAuthAfterPing(*ctxPtr)
+		}
+	}
 }
 
 func (tc *TelegramClient) onTransfer(ctx context.Context, _ *telegram.Client, fn func(context.Context) error) error {
@@ -638,6 +761,9 @@ func (tc *TelegramClient) Connect(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	tc.clientCtx = ctx
 	tc.clientCancel = cancel
+	tc.simBindCtx.Store(&ctx)
+	tc.simBindRestricted.Store(false)
+	tc.simBindLastCheck.Store(0)
 	tc.clientDone.Clear()
 	tc.clientInitialized.Clear()
 	tc.resolver.reset()

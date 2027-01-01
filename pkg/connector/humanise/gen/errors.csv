@@ -410,6 +410,8 @@ SHORTNAME_OCCUPY_FAILED,400,An error occurred when trying to register the short-
 SHORT_NAME_INVALID,400,The specified short name is invalid
 SHORT_NAME_OCCUPIED,400,The specified short name is already in use
 SIGN_IN_FAILED,500,Failure while signing in
+SIM_BIND_LIMITED,403,Your Telegram account is temporarily limited until you verify your SIM card in the official Telegram app
+SIM_BIND_REQUIRED,401,Your Telegram session is temporarily restricted until you verify your SIM card in the official Telegram app
 SLOWMODE_MULTI_MSGS_DISABLED,400,"Slowmode is enabled, you cannot forward multiple messages to this group"
 SLOWMODE_WAIT_X,420,A wait of {seconds} seconds is required before sending another message in this chat
 SMS_CODE_CREATE_FAILED,400,An error occurred while creating the SMS code

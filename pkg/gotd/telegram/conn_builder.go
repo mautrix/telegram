@@ -91,13 +91,14 @@ func (c *Client) createConn(
 	return c.create(
 		c.primaryDC(s.DC), mode, c.appID,
 		opts, manager.ConnOptions{
-			DC:          s.DC,
-			Test:        c.testDC,
-			Device:      c.device,
-			Handler:     c.asHandler(),
-			Setup:       setup,
-			OnDead:      onDead,
-			OnAuthError: onAuthError,
+			DC:                s.DC,
+			Test:              c.testDC,
+			Device:            c.device,
+			Handler:           c.asHandler(),
+			Setup:             setup,
+			OnDead:            onDead,
+			OnAuthError:       onAuthError,
+			OnSimBindRequired: c.onSimBindRequired,
 		},
 	)
 }

@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram/auth"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tgerr"
 )
@@ -157,15 +158,26 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 
 	if err := func() error {
 		m.mux.Lock()
-		defer m.mux.Unlock()
-
-		if m.state != nil {
-			return errors.Errorf("already authorized (userID: %d)", m.state.selfID)
+		alreadyAuthorized := m.state != nil
+		var prevSelfID int64
+		if alreadyAuthorized {
+			prevSelfID = m.state.selfID
+		}
+		m.mux.Unlock()
+		if alreadyAuthorized {
+			return errors.Errorf("already authorized (userID: %d)", prevSelfID)
 		}
 
 		state, err := m.loadState(ctx, api, userID, opt.Forget)
 		if err != nil {
 			return errors.Wrap(err, "load internalState")
+		}
+
+		m.mux.Lock()
+		defer m.mux.Unlock()
+
+		if m.state != nil {
+			return errors.Errorf("already authorized (userID: %d)", m.state.selfID)
 		}
 		channels := make(map[int64]PtsAccessHashTuple)
 		var leftChannels []int64
@@ -327,17 +339,32 @@ func (m *Manager) loadState(ctx context.Context, api API, userID int64, forget b
 onNotFound:
 	var state State
 	if forget {
-		remote, err := api.UpdatesGetState(ctx)
-		if err != nil {
-			return State{}, errors.Wrap(err, "get remote internalState")
+		retryDelay := 5 * time.Second
+		for {
+			remote, err := api.UpdatesGetState(ctx)
+			if err == nil {
+				state = state.fromRemote(remote)
+				if err := m.cfg.Storage.SetState(ctx, userID, state); err != nil {
+					return State{}, err
+				}
+				return state, nil
+			}
+			if !auth.IsSimBindRequired(err) {
+				return State{}, errors.Wrap(err, "get remote internalState")
+			}
+			m.lg.Warn("Waiting to load update state while SIM binding is required",
+				zap.Error(err),
+				zap.Duration("retry_in", retryDelay),
+			)
+			timer := time.NewTimer(retryDelay)
+			retryDelay = min(retryDelay*2, time.Minute)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return State{}, errors.Wrap(ctx.Err(), "get remote internalState")
+			}
 		}
-
-		state = state.fromRemote(remote)
-		if err := m.cfg.Storage.SetState(ctx, userID, state); err != nil {
-			return State{}, err
-		}
-
-		return state, nil
 	}
 
 	state, found, err := m.cfg.Storage.GetState(ctx, userID)
