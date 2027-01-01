@@ -9,7 +9,15 @@ func IsPtsUpdate(u UpdateClass) (pts, ptsCount int, ok bool) {
 									  (not (contains $s.Name "Channel")) }}
 {{- $ptsCount := or (and (hasField $s.Fields "PtsCount" "int") "u.PtsCount") "0" }}
 	case *{{ $s.Name }}:
+{{- if eq $s.Name "UpdateDeleteMessagesUpTo" }}
+		if u.Peer != nil {
+			if _, isChannel := u.Peer.(*PeerChannel); !isChannel {
+				return u.Pts, {{ $ptsCount }}, true
+			}
+		}
+{{- else }}
 		return u.Pts, {{ $ptsCount }}, true
+{{- end }}
 {{- end }}{{ end }}
 	}
 
@@ -31,11 +39,15 @@ func IsChannelPtsUpdate(u UpdateClass) (channelID int64, pts, ptsCount int, ok b
 	switch u := u.(type) {
 {{- range $s := $.Structs }}{{ if and (eq $s.Interface "UpdateClass") 
 		  							  (hasField $s.Fields "Pts" "int") 
-									  (contains $s.Name "Channel") }}
+									  (or (contains $s.Name "Channel") (eq $s.Name "UpdateDeleteMessagesUpTo")) }}
 {{- $ptsCount := or (and (hasField $s.Fields "PtsCount" "int") "u.PtsCount") "0" }}
 	case *{{ $s.Name }}:
 {{- if (hasField $s.Fields "ChannelID" "int64") }}
 		return u.ChannelID, u.Pts, {{ $ptsCount }}, true, nil
+{{- else if (hasField $s.Fields "Peer" "PeerClass") }}
+		if c, isChannel := u.Peer.(*PeerChannel); isChannel {
+			return c.ChannelID, u.Pts, {{ $ptsCount }}, true, nil
+		}
 {{- else }}
 		channelID, err = extractChannelID(u.Message)
 		return channelID, u.Pts, {{ $ptsCount }}, true, err
