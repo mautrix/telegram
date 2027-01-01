@@ -496,6 +496,51 @@ func (tc *TelegramClient) convertServiceToMatrix(
 				CallType: event.BeeperActionMessageCallTypeVideo,
 			},
 		})
+	case *tg.MessageActionBotInvite:
+		if action.InviterID == 0 {
+			break
+		}
+		ghost, err := tc.main.Bridge.GetGhostByID(ctx, ids.MakeUserID(action.InviterID))
+		if err != nil {
+			return nil, err
+		}
+		if ghost.Name == "" && tc.client != nil {
+			if info, infoErr := tc.GetUserInfo(ctx, ghost); infoErr != nil {
+				zerolog.Ctx(ctx).Debug().Err(infoErr).Int64("inviter_id", action.InviterID).Msg("Failed to fetch bot inviter user info")
+			} else if info != nil {
+				ghost.UpdateInfo(ctx, info)
+			}
+		}
+		name := ghost.Name
+		if username, err := tc.main.Store.Username.Get(ctx, ids.PeerTypeUser, action.InviterID); err == nil && username != "" {
+			name = "@" + username
+		}
+		if name == "" {
+			name = strconv.FormatInt(action.InviterID, 10)
+		}
+		mxid := ghost.Intent.GetMXID()
+		if action.InviterID == tc.telegramUserID {
+			mxid = tc.userLogin.UserMXID
+		} else if login := tc.main.Bridge.GetCachedUserLoginByID(ids.MakeUserLoginID(action.InviterID)); login != nil {
+			mxid = login.UserMXID
+		}
+		mentionHTML := fmt.Sprintf(`<a href="%s">%s</a>`, mxid.URI().MatrixToURL(), html.EscapeString(name))
+		fromBot := msg.Out == tc.metadata.IsBot
+		var body, formatted string
+		if fromBot {
+			body = fmt.Sprintf("%s invited you to this bot", name)
+			formatted = fmt.Sprintf("%s invited you to this bot", mentionHTML)
+		} else {
+			body = fmt.Sprintf("Was invited to this bot by %s", name)
+			formatted = fmt.Sprintf("Was invited to this bot by %s", mentionHTML)
+		}
+		cm = wrapConvertedContent(&event.MessageEventContent{
+			MsgType:       event.MsgNotice,
+			Body:          body,
+			Format:        event.FormatHTML,
+			FormattedBody: formatted,
+			Mentions:      &event.Mentions{UserIDs: []id.UserID{mxid}},
+		})
 	}
 	if cm == nil {
 		zerolog.Ctx(ctx).Debug().Str("action_type", msg.Action.TypeName()).Msg("Unsupported service message")

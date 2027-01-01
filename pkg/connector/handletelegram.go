@@ -667,6 +667,8 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 			GetChatInfoFunc: tc.GetChatInfo,
 		})
 		return resultToError(res)
+	case *tg.MessageActionBotInvite:
+		return tc.handleServiceMessageWithConverter(eventMeta.WithCreatePortal(true), msg)
 	default:
 		return tc.handleServiceMessageWithConverter(eventMeta, msg)
 	}
