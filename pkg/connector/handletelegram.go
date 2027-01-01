@@ -110,6 +110,7 @@ func (tc *TelegramClient) selfLeaveChat(ctx context.Context, portalKey networkid
 				},
 			},
 			OnlyForMe: true,
+			Children:  true,
 		})
 		if err = resultToError(res); err != nil {
 			return err
