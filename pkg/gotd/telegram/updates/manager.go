@@ -53,6 +53,54 @@ func New(cfg Config) *Manager {
 	}
 }
 
+func splitSimBindUpdates(u tg.UpdatesClass) (simBind []tg.UpdateClass, rest tg.UpdatesClass) {
+	switch u := u.(type) {
+	case *tg.UpdateShort:
+		if sb, ok := u.Update.(*tg.UpdateSimBindState); ok {
+			return []tg.UpdateClass{sb}, nil
+		}
+		return nil, u
+	case *tg.Updates:
+		var other []tg.UpdateClass
+		for _, upd := range u.Updates {
+			if sb, ok := upd.(*tg.UpdateSimBindState); ok {
+				simBind = append(simBind, sb)
+			} else {
+				other = append(other, upd)
+			}
+		}
+		if len(simBind) == 0 {
+			return nil, u
+		}
+		if len(other) == 0 {
+			return simBind, nil
+		}
+		cp := *u
+		cp.Updates = other
+		return simBind, &cp
+	case *tg.UpdatesCombined:
+		var other []tg.UpdateClass
+		for _, upd := range u.Updates {
+			if sb, ok := upd.(*tg.UpdateSimBindState); ok {
+				simBind = append(simBind, sb)
+			} else {
+				other = append(other, upd)
+			}
+		}
+		if len(simBind) == 0 {
+			return nil, u
+		}
+		if len(other) == 0 {
+			return simBind, nil
+		}
+		cp := *u
+		cp.Updates = other
+		return simBind, &cp
+	default:
+		return nil, u
+	}
+}
+
 // Handle handles updates.
 //
 // Important:
@@ -66,32 +114,18 @@ func (m *Manager) Handle(ctx context.Context, u tg.UpdatesClass) error {
 	m.mux.Lock()
 	state := m.state
 	simBindWaiting := m.simBindWaiting
-	if state == nil && simBindWaiting && len(m.pendingUpdates) < 100 {
-		m.pendingUpdates = append(m.pendingUpdates, u)
+	var simBind []tg.UpdateClass
+	if state == nil && simBindWaiting {
+		var rest tg.UpdatesClass
+		simBind, rest = splitSimBindUpdates(u)
+		if rest != nil && len(m.pendingUpdates) < 100 {
+			m.pendingUpdates = append(m.pendingUpdates, rest)
+		}
 	}
 	m.mux.Unlock()
 
 	if state == nil {
 		if simBindWaiting {
-			var simBind []tg.UpdateClass
-			switch u := u.(type) {
-			case *tg.UpdateShort:
-				if sb, ok := u.Update.(*tg.UpdateSimBindState); ok {
-					simBind = []tg.UpdateClass{sb}
-				}
-			case *tg.Updates:
-				for _, upd := range u.Updates {
-					if sb, ok := upd.(*tg.UpdateSimBindState); ok {
-						simBind = append(simBind, sb)
-					}
-				}
-			case *tg.UpdatesCombined:
-				for _, upd := range u.Updates {
-					if sb, ok := upd.(*tg.UpdateSimBindState); ok {
-						simBind = append(simBind, sb)
-					}
-				}
-			}
 			if len(simBind) == 0 {
 				return nil
 			}
