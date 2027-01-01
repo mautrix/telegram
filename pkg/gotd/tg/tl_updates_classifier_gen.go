@@ -54,7 +54,11 @@ func IsPtsUpdate(u UpdateClass) (pts, ptsCount int, ok bool) {
 	case *UpdateMessageWidgetData:
 		return u.Pts, u.PtsCount, true
 	case *UpdateDeleteMessagesUpTo:
-		return u.Pts, u.PtsCount, true
+		if u.Peer != nil {
+			if _, isChannel := u.Peer.(*PeerChannel); !isChannel {
+				return u.Pts, u.PtsCount, true
+			}
+		}
 	}
 
 	return
@@ -119,6 +123,10 @@ func IsChannelPtsUpdate(u UpdateClass) (channelID int64, pts, ptsCount int, ok b
 		return u.ChannelID, u.Pts, u.PtsCount, true, nil
 	case *UpdatePinnedChannelMessages:
 		return u.ChannelID, u.Pts, u.PtsCount, true, nil
+	case *UpdateDeleteMessagesUpTo:
+		if c, isChannel := u.Peer.(*PeerChannel); isChannel {
+			return c.ChannelID, u.Pts, u.PtsCount, true, nil
+		}
 	}
 
 	return
