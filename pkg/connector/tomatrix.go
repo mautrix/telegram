@@ -154,6 +154,8 @@ func (tc *TelegramClient) mediaToMatrix(
 			name = "Giveaways"
 		case tg.MessageMediaVideoStreamTypeID:
 			name = "Live streams"
+		case tg.MessageMediaWidgetTypeID:
+			name = "Widgets"
 		default:
 			name = media.TypeName()
 		}
