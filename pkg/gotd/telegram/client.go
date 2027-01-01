@@ -60,10 +60,10 @@ type Client struct {
 
 	// Connection factory fields.
 	connsCounter      atomic.Int64
-	create            connConstructor        // immutable
-	resolver          dcs.Resolver           // immutable
-	onDead            func()                 // immutable
-	onAuthError       func(error)            // immutable
+	create            connConstructor // immutable
+	resolver          dcs.Resolver    // immutable
+	onDead            func()          // immutable
+	onAuthError       func(error)     // immutable
 	onSimBindRequired func(error)
 	onConnected       func(*tg.User)         // immutable
 	newConnBackoff    func() backoff.BackOff // immutable

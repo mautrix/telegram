@@ -53,6 +53,49 @@ func New(cfg Config) *Manager {
 	}
 }
 
+func adjustStateForPendingUpdates(state *State, pending []tg.UpdatesClass) bool {
+	changed := false
+	lowerPts := func(pts, ptsCount int) {
+		if pts > ptsCount && pts-ptsCount < state.Pts {
+			state.Pts = pts - ptsCount
+			changed = true
+		}
+	}
+	lowerQts := func(qts int) {
+		if qts > 1 && qts-1 < state.Qts {
+			state.Qts = qts - 1
+			changed = true
+		}
+	}
+	inspectList := func(list []tg.UpdateClass) {
+		for _, upd := range list {
+			if pts, ptsCount, ok := tg.IsPtsUpdate(upd); ok {
+				lowerPts(pts, ptsCount)
+			}
+			if qts, ok := tg.IsQtsUpdate(upd); ok {
+				lowerQts(qts)
+			}
+		}
+	}
+	for _, u := range pending {
+		switch u := u.(type) {
+		case *tg.UpdateShort:
+			inspectList([]tg.UpdateClass{u.Update})
+		case *tg.UpdateShortMessage:
+			lowerPts(u.Pts, u.PtsCount)
+		case *tg.UpdateShortChatMessage:
+			lowerPts(u.Pts, u.PtsCount)
+		case *tg.UpdateShortSentMessage:
+			lowerPts(u.Pts, u.PtsCount)
+		case *tg.Updates:
+			inspectList(u.Updates)
+		case *tg.UpdatesCombined:
+			inspectList(u.Updates)
+		}
+	}
+	return changed
+}
+
 func splitSimBindUpdates(u tg.UpdatesClass) (simBind []tg.UpdateClass, rest tg.UpdatesClass) {
 	switch u := u.(type) {
 	case *tg.UpdateShort:
@@ -352,6 +395,14 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 			diffLim = diffLimitBot
 		}
 
+		pendingUpdates = m.pendingUpdates
+		m.pendingUpdates = nil
+		if adjustStateForPendingUpdates(&state, pendingUpdates) {
+			if err := m.cfg.Storage.SetState(ctx, userID, state); err != nil {
+				return err
+			}
+		}
+
 		m.state = newState(ctx, stateConfig{
 			State:            state,
 			Channels:         channels,
@@ -371,8 +422,6 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 			WorkGroup:        wg,
 		})
 		st = m.state
-		pendingUpdates = m.pendingUpdates
-		m.pendingUpdates = nil
 
 		return nil
 	}(); err != nil {
