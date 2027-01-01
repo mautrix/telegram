@@ -918,6 +918,139 @@ func (tc *TelegramClient) onDeleteMessages(ctx context.Context, channelID int64,
 	return nil
 }
 
+func (tc *TelegramClient) onDeleteMessagesUpTo(ctx context.Context, update *tg.UpdateDeleteMessagesUpTo) error {
+	if update.MaxID <= 0 || update.Peer == nil {
+		return nil
+	}
+	if tc.main.Config.MaxTelegramDelete == 0 {
+		zerolog.Ctx(ctx).Debug().
+			Stringer("peer", update.Peer).
+			Int("max_id", update.MaxID).
+			Msg("Ignoring range delete message event because max_telegram_delete is 0")
+		return nil
+	}
+
+	var channelID int64
+	var threadRootID networkid.MessageID
+	var portalKeys []networkid.PortalKey
+	topMsgID, hasTopMsgID := update.GetTopMsgID()
+	switch peer := update.Peer.(type) {
+	case *tg.PeerChannel:
+		channelID = peer.ChannelID
+		if hasTopMsgID && topMsgID != 0 {
+			if topMsgID == 1 {
+				topMsgID = 0
+			}
+			portalKeys = []networkid.PortalKey{tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, topMsgID)}
+		} else {
+			seen := make(map[networkid.PortalKey]struct{})
+			addPortal := func(key networkid.PortalKey) {
+				if _, ok := seen[key]; !ok {
+					seen[key] = struct{}{}
+					portalKeys = append(portalKeys, key)
+				}
+			}
+			addPortal(tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0))
+			spaceKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, ids.TopicIDSpaceRoom)
+			children, err := tc.main.Bridge.DB.Portal.GetChildren(ctx, spaceKey)
+			if err != nil {
+				return fmt.Errorf("failed to get child portals for range deletion: %w", err)
+			}
+			for _, child := range children {
+				addPortal(child.PortalKey)
+			}
+			topics, err := tc.main.Store.Topic.GetAll(ctx, channelID)
+			if err != nil {
+				return fmt.Errorf("failed to get topics for range deletion: %w", err)
+			}
+			for _, topicID := range topics {
+				if topicID == 1 {
+					topicID = 0
+				}
+				addPortal(tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, topicID))
+			}
+		}
+	case *tg.PeerUser:
+		portalKeys = []networkid.PortalKey{tc.makePortalKeyFromPeer(peer, 0)}
+		if hasTopMsgID && topMsgID != 0 {
+			threadRootID = ids.MakeMessageID(nil, topMsgID)
+		}
+	case *tg.PeerChat:
+		portalKeys = []networkid.PortalKey{tc.makePortalKeyFromPeer(peer, 0)}
+	default:
+		zerolog.Ctx(ctx).Warn().Type("peer_type", update.Peer).Msg("Ignoring range delete for unsupported peer type")
+		return nil
+	}
+
+	type deleteTarget struct {
+		portalKey networkid.PortalKey
+		messageID networkid.MessageID
+	}
+	var targets []deleteTarget
+	for _, portalKey := range portalKeys {
+		limit := 0
+		if tc.main.Config.MaxTelegramDelete > 0 {
+			limit = tc.main.Config.MaxTelegramDelete - len(targets) + 1
+		}
+		msgIDs, err := tc.main.Store.GetTelegramMessageIDsUpTo(
+			ctx,
+			tc.main.Bridge.ID,
+			portalKey,
+			channelID,
+			threadRootID,
+			update.MaxID,
+			limit,
+		)
+		if err != nil {
+			return err
+		}
+		for _, wrappedID := range msgIDs {
+			_, parsedMsgID, err := ids.ParseMessageID(wrappedID)
+			if err != nil || parsedMsgID <= 0 || parsedMsgID > update.MaxID {
+				continue
+			}
+			targets = append(targets, deleteTarget{
+				portalKey: portalKey,
+				messageID: wrappedID,
+			})
+		}
+		if !tc.main.Config.ShouldBridgeDeletion(len(targets)) {
+			zerolog.Ctx(ctx).Debug().
+				Int64("channel_id", channelID).
+				Int("max_id", update.MaxID).
+				Int("deleted_message_count", len(targets)).
+				Msg("Ignoring range delete message event with too many targets")
+			return nil
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	start := time.Now()
+	for _, target := range targets {
+		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.MessageRemove{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventMessageRemove,
+				PortalKey: target.portalKey,
+			},
+			TargetMessage:   target.messageID,
+			HidePlaceholder: true,
+		})
+		if err := resultToError(res); err != nil {
+			return err
+		}
+	}
+	end := time.Since(start)
+	tc.userLogin.TrackAnalytics("Telegram Message Deletion", map[string]any{
+		"duration_ms": end.Milliseconds(),
+		"count":       len(targets),
+		"is_channel":  channelID != 0,
+		"is_range":    true,
+	})
+	return nil
+}
+
 func (tc *TelegramClient) updateGhost(ctx context.Context, userID int64, user *tg.User) (*bridgev2.UserInfo, error) {
 	ghost, err := tc.main.Bridge.GetGhostByID(ctx, ids.MakeUserID(userID))
 	if err != nil {
@@ -1086,6 +1219,8 @@ func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.Up
 		return tc.onDeleteMessages(ctx, 0, update)
 	case *tg.UpdateDeleteChannelMessages:
 		return tc.onDeleteMessages(ctx, update.ChannelID, update)
+	case *tg.UpdateDeleteMessagesUpTo:
+		return tc.onDeleteMessagesUpTo(ctx, update)
 	case *tg.UpdateEditMessage:
 		return tc.onMessageEdit(ctx, update)
 	case *tg.UpdateEditChannelMessage:
