@@ -31,8 +31,9 @@ var _ telegram.UpdateHandler = (*Manager)(nil)
 // for getDifference/getChannelDifference results.
 // You SHOULD NOT use them in update handlers at all.
 type Manager struct {
-	state *internalState
-	mux   sync.Mutex
+	state          *internalState
+	mux            sync.Mutex
+	simBindWaiting bool
 
 	// immutable:
 
@@ -63,9 +64,35 @@ func (m *Manager) Handle(ctx context.Context, u tg.UpdatesClass) error {
 
 	m.mux.Lock()
 	state := m.state
+	simBindWaiting := m.simBindWaiting
 	m.mux.Unlock()
 
 	if state == nil {
+		if simBindWaiting {
+			var simBind []tg.UpdateClass
+			switch u := u.(type) {
+			case *tg.UpdateShort:
+				if sb, ok := u.Update.(*tg.UpdateSimBindState); ok {
+					simBind = []tg.UpdateClass{sb}
+				}
+			case *tg.Updates:
+				for _, upd := range u.Updates {
+					if sb, ok := upd.(*tg.UpdateSimBindState); ok {
+						simBind = append(simBind, sb)
+					}
+				}
+			case *tg.UpdatesCombined:
+				for _, upd := range u.Updates {
+					if sb, ok := upd.(*tg.UpdateSimBindState); ok {
+						simBind = append(simBind, sb)
+					}
+				}
+			}
+			if len(simBind) == 0 {
+				return nil
+			}
+			return m.cfg.Handler.Handle(ctx, &tg.Updates{Updates: simBind})
+		}
 		m.lg.Debug("Handle (no internalState)")
 		var err error
 		switch u := u.(type) {
@@ -158,26 +185,15 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 
 	if err := func() error {
 		m.mux.Lock()
-		alreadyAuthorized := m.state != nil
-		var prevSelfID int64
-		if alreadyAuthorized {
-			prevSelfID = m.state.selfID
-		}
-		m.mux.Unlock()
-		if alreadyAuthorized {
-			return errors.Errorf("already authorized (userID: %d)", prevSelfID)
+		defer m.mux.Unlock()
+
+		if m.state != nil {
+			return errors.Errorf("already authorized (userID: %d)", m.state.selfID)
 		}
 
 		state, err := m.loadState(ctx, api, userID, opt.Forget)
 		if err != nil {
 			return errors.Wrap(err, "load internalState")
-		}
-
-		m.mux.Lock()
-		defer m.mux.Unlock()
-
-		if m.state != nil {
-			return errors.Errorf("already authorized (userID: %d)", m.state.selfID)
 		}
 		channels := make(map[int64]PtsAccessHashTuple)
 		var leftChannels []int64
@@ -358,11 +374,20 @@ onNotFound:
 			)
 			timer := time.NewTimer(retryDelay)
 			retryDelay = min(retryDelay*2, time.Minute)
+			m.simBindWaiting = true
+			m.mux.Unlock()
 			select {
 			case <-timer.C:
 			case <-ctx.Done():
 				timer.Stop()
+			}
+			m.mux.Lock()
+			m.simBindWaiting = false
+			if ctx.Err() != nil {
 				return State{}, errors.Wrap(ctx.Err(), "get remote internalState")
+			}
+			if m.state != nil {
+				return State{}, errors.Errorf("already authorized (userID: %d)", m.state.selfID)
 			}
 		}
 	}
