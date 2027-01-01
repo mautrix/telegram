@@ -31,7 +31,7 @@ var (
 	_ = tdjson.Encoder{}
 )
 
-// MessagesTranslateTextRequest represents TL type `messages.translateText#a5eec345`.
+// MessagesTranslateTextRequest represents TL type `messages.translateText#f635d2ef`.
 // Translate a given text.
 // Styled text entities¹ will only be preserved for Telegram Premium² users.
 //
@@ -64,10 +64,14 @@ type MessagesTranslateTextRequest struct {
 	//
 	// Use SetTone and GetTone helpers.
 	Tone string
+	// Ref field of MessagesTranslateTextRequest.
+	//
+	// Use SetRef and GetRef helpers.
+	Ref string
 }
 
 // MessagesTranslateTextRequestTypeID is TL type id of MessagesTranslateTextRequest.
-const MessagesTranslateTextRequestTypeID = 0xa5eec345
+const MessagesTranslateTextRequestTypeID = 0xf635d2ef
 
 // Ensuring interfaces in compile-time for MessagesTranslateTextRequest.
 var (
@@ -99,6 +103,9 @@ func (t *MessagesTranslateTextRequest) Zero() bool {
 	if !(t.Tone == "") {
 		return false
 	}
+	if !(t.Ref == "") {
+		return false
+	}
 
 	return true
 }
@@ -119,6 +126,7 @@ func (t *MessagesTranslateTextRequest) FillFrom(from interface {
 	GetText() (value []TextWithEntities, ok bool)
 	GetToLang() (value string)
 	GetTone() (value string, ok bool)
+	GetRef() (value string, ok bool)
 }) {
 	if val, ok := from.GetPeer(); ok {
 		t.Peer = val
@@ -135,6 +143,10 @@ func (t *MessagesTranslateTextRequest) FillFrom(from interface {
 	t.ToLang = from.GetToLang()
 	if val, ok := from.GetTone(); ok {
 		t.Tone = val
+	}
+
+	if val, ok := from.GetRef(); ok {
+		t.Ref = val
 	}
 
 }
@@ -186,6 +198,11 @@ func (t *MessagesTranslateTextRequest) TypeInfo() tdp.Type {
 			SchemaName: "tone",
 			Null:       !t.Flags.Has(2),
 		},
+		{
+			Name:       "Ref",
+			SchemaName: "ref",
+			Null:       !t.Flags.Has(3),
+		},
 	}
 	return typ
 }
@@ -204,12 +221,15 @@ func (t *MessagesTranslateTextRequest) SetFlags() {
 	if !(t.Tone == "") {
 		t.Flags.Set(2)
 	}
+	if !(t.Ref == "") {
+		t.Flags.Set(3)
+	}
 }
 
 // Encode implements bin.Encoder.
 func (t *MessagesTranslateTextRequest) Encode(b *bin.Buffer) error {
 	if t == nil {
-		return fmt.Errorf("can't encode messages.translateText#a5eec345 as nil")
+		return fmt.Errorf("can't encode messages.translateText#f635d2ef as nil")
 	}
 	b.PutID(MessagesTranslateTextRequestTypeID)
 	return t.EncodeBare(b)
@@ -218,18 +238,18 @@ func (t *MessagesTranslateTextRequest) Encode(b *bin.Buffer) error {
 // EncodeBare implements bin.BareEncoder.
 func (t *MessagesTranslateTextRequest) EncodeBare(b *bin.Buffer) error {
 	if t == nil {
-		return fmt.Errorf("can't encode messages.translateText#a5eec345 as nil")
+		return fmt.Errorf("can't encode messages.translateText#f635d2ef as nil")
 	}
 	t.SetFlags()
 	if err := t.Flags.Encode(b); err != nil {
-		return fmt.Errorf("unable to encode messages.translateText#a5eec345: field flags: %w", err)
+		return fmt.Errorf("unable to encode messages.translateText#f635d2ef: field flags: %w", err)
 	}
 	if t.Flags.Has(0) {
 		if t.Peer == nil {
-			return fmt.Errorf("unable to encode messages.translateText#a5eec345: field peer is nil")
+			return fmt.Errorf("unable to encode messages.translateText#f635d2ef: field peer is nil")
 		}
 		if err := t.Peer.Encode(b); err != nil {
-			return fmt.Errorf("unable to encode messages.translateText#a5eec345: field peer: %w", err)
+			return fmt.Errorf("unable to encode messages.translateText#f635d2ef: field peer: %w", err)
 		}
 	}
 	if t.Flags.Has(0) {
@@ -242,7 +262,7 @@ func (t *MessagesTranslateTextRequest) EncodeBare(b *bin.Buffer) error {
 		b.PutVectorHeader(len(t.Text))
 		for idx, v := range t.Text {
 			if err := v.Encode(b); err != nil {
-				return fmt.Errorf("unable to encode messages.translateText#a5eec345: field text element with index %d: %w", idx, err)
+				return fmt.Errorf("unable to encode messages.translateText#f635d2ef: field text element with index %d: %w", idx, err)
 			}
 		}
 	}
@@ -250,16 +270,19 @@ func (t *MessagesTranslateTextRequest) EncodeBare(b *bin.Buffer) error {
 	if t.Flags.Has(2) {
 		b.PutString(t.Tone)
 	}
+	if t.Flags.Has(3) {
+		b.PutString(t.Ref)
+	}
 	return nil
 }
 
 // Decode implements bin.Decoder.
 func (t *MessagesTranslateTextRequest) Decode(b *bin.Buffer) error {
 	if t == nil {
-		return fmt.Errorf("can't decode messages.translateText#a5eec345 to nil")
+		return fmt.Errorf("can't decode messages.translateText#f635d2ef to nil")
 	}
 	if err := b.ConsumeID(MessagesTranslateTextRequestTypeID); err != nil {
-		return fmt.Errorf("unable to decode messages.translateText#a5eec345: %w", err)
+		return fmt.Errorf("unable to decode messages.translateText#f635d2ef: %w", err)
 	}
 	return t.DecodeBare(b)
 }
@@ -267,24 +290,24 @@ func (t *MessagesTranslateTextRequest) Decode(b *bin.Buffer) error {
 // DecodeBare implements bin.BareDecoder.
 func (t *MessagesTranslateTextRequest) DecodeBare(b *bin.Buffer) error {
 	if t == nil {
-		return fmt.Errorf("can't decode messages.translateText#a5eec345 to nil")
+		return fmt.Errorf("can't decode messages.translateText#f635d2ef to nil")
 	}
 	{
 		if err := t.Flags.Decode(b); err != nil {
-			return fmt.Errorf("unable to decode messages.translateText#a5eec345: field flags: %w", err)
+			return fmt.Errorf("unable to decode messages.translateText#f635d2ef: field flags: %w", err)
 		}
 	}
 	if t.Flags.Has(0) {
 		value, err := DecodeInputPeer(b)
 		if err != nil {
-			return fmt.Errorf("unable to decode messages.translateText#a5eec345: field peer: %w", err)
+			return fmt.Errorf("unable to decode messages.translateText#f635d2ef: field peer: %w", err)
 		}
 		t.Peer = value
 	}
 	if t.Flags.Has(0) {
 		headerLen, err := b.VectorHeader()
 		if err != nil {
-			return fmt.Errorf("unable to decode messages.translateText#a5eec345: field id: %w", err)
+			return fmt.Errorf("unable to decode messages.translateText#f635d2ef: field id: %w", err)
 		}
 
 		if headerLen > 0 {
@@ -293,7 +316,7 @@ func (t *MessagesTranslateTextRequest) DecodeBare(b *bin.Buffer) error {
 		for idx := 0; idx < headerLen; idx++ {
 			value, err := b.Int()
 			if err != nil {
-				return fmt.Errorf("unable to decode messages.translateText#a5eec345: field id: %w", err)
+				return fmt.Errorf("unable to decode messages.translateText#f635d2ef: field id: %w", err)
 			}
 			t.ID = append(t.ID, value)
 		}
@@ -301,7 +324,7 @@ func (t *MessagesTranslateTextRequest) DecodeBare(b *bin.Buffer) error {
 	if t.Flags.Has(1) {
 		headerLen, err := b.VectorHeader()
 		if err != nil {
-			return fmt.Errorf("unable to decode messages.translateText#a5eec345: field text: %w", err)
+			return fmt.Errorf("unable to decode messages.translateText#f635d2ef: field text: %w", err)
 		}
 
 		if headerLen > 0 {
@@ -310,7 +333,7 @@ func (t *MessagesTranslateTextRequest) DecodeBare(b *bin.Buffer) error {
 		for idx := 0; idx < headerLen; idx++ {
 			var value TextWithEntities
 			if err := value.Decode(b); err != nil {
-				return fmt.Errorf("unable to decode messages.translateText#a5eec345: field text: %w", err)
+				return fmt.Errorf("unable to decode messages.translateText#f635d2ef: field text: %w", err)
 			}
 			t.Text = append(t.Text, value)
 		}
@@ -318,16 +341,23 @@ func (t *MessagesTranslateTextRequest) DecodeBare(b *bin.Buffer) error {
 	{
 		value, err := b.String()
 		if err != nil {
-			return fmt.Errorf("unable to decode messages.translateText#a5eec345: field to_lang: %w", err)
+			return fmt.Errorf("unable to decode messages.translateText#f635d2ef: field to_lang: %w", err)
 		}
 		t.ToLang = value
 	}
 	if t.Flags.Has(2) {
 		value, err := b.String()
 		if err != nil {
-			return fmt.Errorf("unable to decode messages.translateText#a5eec345: field tone: %w", err)
+			return fmt.Errorf("unable to decode messages.translateText#f635d2ef: field tone: %w", err)
 		}
 		t.Tone = value
+	}
+	if t.Flags.Has(3) {
+		value, err := b.String()
+		if err != nil {
+			return fmt.Errorf("unable to decode messages.translateText#f635d2ef: field ref: %w", err)
+		}
+		t.Ref = value
 	}
 	return nil
 }
@@ -412,7 +442,25 @@ func (t *MessagesTranslateTextRequest) GetTone() (value string, ok bool) {
 	return t.Tone, true
 }
 
-// MessagesTranslateText invokes method messages.translateText#a5eec345 returning error if any.
+// SetRef sets value of Ref conditional field.
+func (t *MessagesTranslateTextRequest) SetRef(value string) {
+	t.Flags.Set(3)
+	t.Ref = value
+}
+
+// GetRef returns value of Ref conditional field and
+// boolean which is true if field was set.
+func (t *MessagesTranslateTextRequest) GetRef() (value string, ok bool) {
+	if t == nil {
+		return
+	}
+	if !t.Flags.Has(3) {
+		return value, false
+	}
+	return t.Ref, true
+}
+
+// MessagesTranslateText invokes method messages.translateText#f635d2ef returning error if any.
 // Translate a given text.
 // Styled text entities¹ will only be preserved for Telegram Premium² users.
 //
