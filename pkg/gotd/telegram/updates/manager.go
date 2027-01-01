@@ -34,6 +34,7 @@ type Manager struct {
 	state          *internalState
 	mux            sync.Mutex
 	simBindWaiting bool
+	pendingUpdates []tg.UpdatesClass
 
 	// immutable:
 
@@ -65,6 +66,9 @@ func (m *Manager) Handle(ctx context.Context, u tg.UpdatesClass) error {
 	m.mux.Lock()
 	state := m.state
 	simBindWaiting := m.simBindWaiting
+	if state == nil && simBindWaiting && len(m.pendingUpdates) < 100 {
+		m.pendingUpdates = append(m.pendingUpdates, u)
+	}
 	m.mux.Unlock()
 
 	if state == nil {
@@ -183,6 +187,8 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 
 	wg, ctx := errgroup.WithContext(ctx)
 
+	var st *internalState
+	var pendingUpdates []tg.UpdatesClass
 	if err := func() error {
 		m.mux.Lock()
 		defer m.mux.Unlock()
@@ -193,6 +199,7 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 
 		state, err := m.loadState(ctx, api, userID, opt.Forget)
 		if err != nil {
+			m.pendingUpdates = nil
 			return errors.Wrap(err, "load internalState")
 		}
 		channels := make(map[int64]PtsAccessHashTuple)
@@ -329,6 +336,9 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 			DiffLimit:        diffLim,
 			WorkGroup:        wg,
 		})
+		st = m.state
+		pendingUpdates = m.pendingUpdates
+		m.pendingUpdates = nil
 
 		return nil
 	}(); err != nil {
@@ -338,8 +348,13 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 		opt.OnStart(ctx)
 	}
 	wg.Go(func() error {
-		return m.state.Run(ctx)
+		return st.Run(ctx)
 	})
+	for _, u := range pendingUpdates {
+		if err := st.Push(ctx, u); err != nil {
+			break
+		}
+	}
 	lg.Debug("Waiting for manager workgroup to exit")
 	return wg.Wait()
 }
@@ -410,4 +425,5 @@ func (m *Manager) Reset() {
 	m.mux.Lock()
 	defer m.mux.Unlock()
 	m.state = nil
+	m.pendingUpdates = nil
 }
