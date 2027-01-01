@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram/auth"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tgerr"
 )
@@ -30,8 +31,10 @@ var _ telegram.UpdateHandler = (*Manager)(nil)
 // for getDifference/getChannelDifference results.
 // You SHOULD NOT use them in update handlers at all.
 type Manager struct {
-	state *internalState
-	mux   sync.Mutex
+	state          *internalState
+	mux            sync.Mutex
+	simBindWaiting bool
+	pendingUpdates []tg.UpdatesClass
 
 	// immutable:
 
@@ -50,6 +53,97 @@ func New(cfg Config) *Manager {
 	}
 }
 
+func adjustStateForPendingUpdates(state *State, pending []tg.UpdatesClass) bool {
+	changed := false
+	lowerPts := func(pts, ptsCount int) {
+		if pts > ptsCount && pts-ptsCount < state.Pts {
+			state.Pts = pts - ptsCount
+			changed = true
+		}
+	}
+	lowerQts := func(qts int) {
+		if qts > 1 && qts-1 < state.Qts {
+			state.Qts = qts - 1
+			changed = true
+		}
+	}
+	inspectList := func(list []tg.UpdateClass) {
+		for _, upd := range list {
+			if pts, ptsCount, ok := tg.IsPtsUpdate(upd); ok {
+				lowerPts(pts, ptsCount)
+			}
+			if qts, ok := tg.IsQtsUpdate(upd); ok {
+				lowerQts(qts)
+			}
+		}
+	}
+	for _, u := range pending {
+		switch u := u.(type) {
+		case *tg.UpdateShort:
+			inspectList([]tg.UpdateClass{u.Update})
+		case *tg.UpdateShortMessage:
+			lowerPts(u.Pts, u.PtsCount)
+		case *tg.UpdateShortChatMessage:
+			lowerPts(u.Pts, u.PtsCount)
+		case *tg.UpdateShortSentMessage:
+			lowerPts(u.Pts, u.PtsCount)
+		case *tg.Updates:
+			inspectList(u.Updates)
+		case *tg.UpdatesCombined:
+			inspectList(u.Updates)
+		}
+	}
+	return changed
+}
+
+func splitSimBindUpdates(u tg.UpdatesClass) (simBind []tg.UpdateClass, rest tg.UpdatesClass) {
+	switch u := u.(type) {
+	case *tg.UpdateShort:
+		if sb, ok := u.Update.(*tg.UpdateSimBindState); ok {
+			return []tg.UpdateClass{sb}, nil
+		}
+		return nil, u
+	case *tg.Updates:
+		var other []tg.UpdateClass
+		for _, upd := range u.Updates {
+			if sb, ok := upd.(*tg.UpdateSimBindState); ok {
+				simBind = append(simBind, sb)
+			} else {
+				other = append(other, upd)
+			}
+		}
+		if len(simBind) == 0 {
+			return nil, u
+		}
+		if len(other) == 0 {
+			return simBind, nil
+		}
+		cp := *u
+		cp.Updates = other
+		return simBind, &cp
+	case *tg.UpdatesCombined:
+		var other []tg.UpdateClass
+		for _, upd := range u.Updates {
+			if sb, ok := upd.(*tg.UpdateSimBindState); ok {
+				simBind = append(simBind, sb)
+			} else {
+				other = append(other, upd)
+			}
+		}
+		if len(simBind) == 0 {
+			return nil, u
+		}
+		if len(other) == 0 {
+			return simBind, nil
+		}
+		cp := *u
+		cp.Updates = other
+		return simBind, &cp
+	default:
+		return nil, u
+	}
+}
+
 // Handle handles updates.
 //
 // Important:
@@ -62,9 +156,24 @@ func (m *Manager) Handle(ctx context.Context, u tg.UpdatesClass) error {
 
 	m.mux.Lock()
 	state := m.state
+	simBindWaiting := m.simBindWaiting
+	var simBind []tg.UpdateClass
+	if state == nil && simBindWaiting {
+		var rest tg.UpdatesClass
+		simBind, rest = splitSimBindUpdates(u)
+		if rest != nil && len(m.pendingUpdates) < 100 {
+			m.pendingUpdates = append(m.pendingUpdates, rest)
+		}
+	}
 	m.mux.Unlock()
 
 	if state == nil {
+		if simBindWaiting {
+			if len(simBind) == 0 {
+				return nil
+			}
+			return m.cfg.Handler.Handle(ctx, &tg.Updates{Updates: simBind})
+		}
 		m.lg.Debug("Handle (no internalState)")
 		var err error
 		switch u := u.(type) {
@@ -155,6 +264,8 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 
 	wg, ctx := errgroup.WithContext(ctx)
 
+	var st *internalState
+	var pendingUpdates []tg.UpdatesClass
 	if err := func() error {
 		m.mux.Lock()
 		defer m.mux.Unlock()
@@ -165,6 +276,7 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 
 		state, err := m.loadState(ctx, api, userID, opt.Forget)
 		if err != nil {
+			m.pendingUpdates = nil
 			return errors.Wrap(err, "load internalState")
 		}
 		channels := make(map[int64]PtsAccessHashTuple)
@@ -283,6 +395,14 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 			diffLim = diffLimitBot
 		}
 
+		pendingUpdates = m.pendingUpdates
+		m.pendingUpdates = nil
+		if adjustStateForPendingUpdates(&state, pendingUpdates) {
+			if err := m.cfg.Storage.SetState(ctx, userID, state); err != nil {
+				return err
+			}
+		}
+
 		m.state = newState(ctx, stateConfig{
 			State:            state,
 			Channels:         channels,
@@ -301,6 +421,7 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 			DiffLimit:        diffLim,
 			WorkGroup:        wg,
 		})
+		st = m.state
 
 		return nil
 	}(); err != nil {
@@ -310,8 +431,13 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 		opt.OnStart(ctx)
 	}
 	wg.Go(func() error {
-		return m.state.Run(ctx)
+		return st.Run(ctx)
 	})
+	for _, u := range pendingUpdates {
+		if err := st.Push(ctx, u); err != nil {
+			break
+		}
+	}
 	lg.Debug("Waiting for manager workgroup to exit")
 	return wg.Wait()
 }
@@ -327,17 +453,41 @@ func (m *Manager) loadState(ctx context.Context, api API, userID int64, forget b
 onNotFound:
 	var state State
 	if forget {
-		remote, err := api.UpdatesGetState(ctx)
-		if err != nil {
-			return State{}, errors.Wrap(err, "get remote internalState")
+		retryDelay := 5 * time.Second
+		for {
+			remote, err := api.UpdatesGetState(ctx)
+			if err == nil {
+				state = state.fromRemote(remote)
+				if err := m.cfg.Storage.SetState(ctx, userID, state); err != nil {
+					return State{}, err
+				}
+				return state, nil
+			}
+			if !auth.IsSimBindRequired(err) {
+				return State{}, errors.Wrap(err, "get remote internalState")
+			}
+			m.lg.Warn("Waiting to load update state while SIM binding is required",
+				zap.Error(err),
+				zap.Duration("retry_in", retryDelay),
+			)
+			timer := time.NewTimer(retryDelay)
+			retryDelay = min(retryDelay*2, time.Minute)
+			m.simBindWaiting = true
+			m.mux.Unlock()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+			}
+			m.mux.Lock()
+			m.simBindWaiting = false
+			if ctx.Err() != nil {
+				return State{}, errors.Wrap(ctx.Err(), "get remote internalState")
+			}
+			if m.state != nil {
+				return State{}, errors.Errorf("already authorized (userID: %d)", m.state.selfID)
+			}
 		}
-
-		state = state.fromRemote(remote)
-		if err := m.cfg.Storage.SetState(ctx, userID, state); err != nil {
-			return State{}, err
-		}
-
-		return state, nil
 	}
 
 	state, found, err := m.cfg.Storage.GetState(ctx, userID)
@@ -358,4 +508,5 @@ func (m *Manager) Reset() {
 	m.mux.Lock()
 	defer m.mux.Unlock()
 	m.state = nil
+	m.pendingUpdates = nil
 }

@@ -838,6 +838,10 @@ func Error(err error) string {
 		return "The specified short name is already in use"
 	case tgerr.Is(err, "SIGN_IN_FAILED"):
 		return "Failure while signing in"
+	case tgerr.Is(err, "SIM_BIND_LIMITED"):
+		return "Your Telegram account is temporarily limited until you verify your SIM card in the official Telegram app"
+	case tgerr.Is(err, "SIM_BIND_REQUIRED"):
+		return "Your Telegram session is temporarily restricted until you verify your SIM card in the official Telegram app"
 	case tgerr.Is(err, "SLOWMODE_MULTI_MSGS_DISABLED"):
 		return "Slowmode is enabled, you cannot forward multiple messages to this group"
 	case tgerr.Is(err, "SLOWMODE_WAIT"):

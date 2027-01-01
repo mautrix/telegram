@@ -550,6 +550,18 @@ func retryDifference[T any](
 		} else if isFatal(err) {
 			return diff, err
 		}
+		if auth.IsSimBindRequired(err) {
+			dur := retryDelay
+			retryDelay = min(retryDelay*2, time.Minute)
+			log.Warn("Waiting to retry difference while SIM binding is required",
+				zap.Error(err),
+				zap.Duration("retry_in", dur),
+			)
+			if err = wait(ctx, dur); err != nil {
+				return diff, err
+			}
+			continue
+		}
 		if failingSince.IsZero() {
 			failingSince = time.Now()
 		} else if !reportedStuck && time.Since(failingSince) > 3*time.Minute {
@@ -583,6 +595,8 @@ func retryDifference[T any](
 
 func isFatalChannelDifferenceError(err error) bool {
 	if _, ok := tgerr.AsFloodWait(err); ok {
+		return false
+	} else if auth.IsSimBindRequired(err) {
 		return false
 	} else if rpcErr, ok := tgerr.As(err); ok && rpcErr.Code > 0 && rpcErr.Code < 500 {
 		return true

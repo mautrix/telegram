@@ -59,14 +59,15 @@ type Client struct {
 	// Ref: https://pkg.go.dev/sync/atomic#pkg-note-BUG
 
 	// Connection factory fields.
-	connsCounter   atomic.Int64
-	create         connConstructor        // immutable
-	resolver       dcs.Resolver           // immutable
-	onDead         func()                 // immutable
-	onAuthError    func(error)            // immutable
-	onConnected    func(*tg.User)         // immutable
-	newConnBackoff func() backoff.BackOff // immutable
-	defaultMode    manager.ConnMode       // immutable
+	connsCounter      atomic.Int64
+	create            connConstructor // immutable
+	resolver          dcs.Resolver    // immutable
+	onDead            func()          // immutable
+	onAuthError       func(error)     // immutable
+	onSimBindRequired func(error)
+	onConnected       func(*tg.User)         // immutable
+	newConnBackoff    func() backoff.BackOff // immutable
+	defaultMode       manager.ConnMode       // immutable
 
 	// Migration state.
 	migrationTimeout time.Duration // immutable
@@ -168,20 +169,21 @@ func NewClient(appID int, appHash string, opt Options) *Client {
 		cfg: manager.NewAtomicConfig(tg.Config{
 			DCOptions: opt.DCList.Options,
 		}),
-		create:           defaultConstructor(),
-		resolver:         opt.Resolver,
-		defaultMode:      mode,
-		newConnBackoff:   opt.ReconnectionBackoff,
-		onDead:           opt.OnDead,
-		onAuthError:      opt.OnAuthError,
-		onConnected:      opt.OnConnected,
-		clock:            opt.Clock,
-		device:           opt.Device,
-		migrationTimeout: opt.MigrationTimeout,
-		noUpdatesMode:    opt.NoUpdates,
-		mw:               opt.Middlewares,
-		onTransfer:       opt.OnTransfer,
-		onSelfError:      opt.OnSelfError,
+		create:            defaultConstructor(),
+		resolver:          opt.Resolver,
+		defaultMode:       mode,
+		newConnBackoff:    opt.ReconnectionBackoff,
+		onDead:            opt.OnDead,
+		onAuthError:       opt.OnAuthError,
+		onSimBindRequired: opt.OnSimBindRequired,
+		onConnected:       opt.OnConnected,
+		clock:             opt.Clock,
+		device:            opt.Device,
+		migrationTimeout:  opt.MigrationTimeout,
+		noUpdatesMode:     opt.NoUpdates,
+		mw:                opt.Middlewares,
+		onTransfer:        opt.OnTransfer,
+		onSelfError:       opt.OnSelfError,
 	}
 	if opt.TracerProvider != nil {
 		client.tracer = opt.TracerProvider.Tracer(oteltg.Name)

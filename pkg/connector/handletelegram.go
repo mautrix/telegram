@@ -952,6 +952,7 @@ func (tc *TelegramClient) updateChannel(ctx context.Context, channel *tg.Channel
 
 const updateHandlerStuck status.BridgeStateErrorCode = "tg-update-handler-stuck"
 const getDifferenceStuck status.BridgeStateErrorCode = "tg-get-difference-stuck"
+const simBindRequired status.BridgeStateErrorCode = "tg-sim-bind-required"
 
 func (tc *TelegramClient) onDifferenceStuck(stuck bool, err error) {
 	if stuck {
@@ -999,46 +1000,68 @@ func (tc *TelegramClient) onUpdateWrapper(ctx context.Context, e tg.Entities, up
 }
 
 func (tc *TelegramClient) runWithStuckCheck(ctx context.Context, fn func() error) error {
-	doneChan := make(chan error, 1)
-	go func() {
-		doneChan <- fn()
-	}()
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
-	startedAt := time.Now()
-	bridgeStateUpdated := false
+	simBindRetryDelay := 5 * time.Second
 	for {
-		select {
-		case <-ticker.C:
-			zerolog.Ctx(ctx).Warn().
-				Time("started_at", startedAt).
-				Msg("Telegram update handling is taking long")
-			if time.Since(startedAt) > 3*time.Minute && !bridgeStateUpdated {
-				bridgeStateUpdated = true
-				tc.userLogin.BridgeState.Send(status.BridgeState{
-					StateEvent: status.StateUnknownError,
-					Error:      updateHandlerStuck,
-					Message:    "Processing messages from Telegram is stuck",
-				})
+		doneChan := make(chan error, 1)
+		go func() {
+			doneChan <- fn()
+		}()
+		ticker := time.NewTicker(10 * time.Second)
+		startedAt := time.Now()
+		bridgeStateUpdated := false
+		var err error
+	waitLoop:
+		for {
+			select {
+			case <-ticker.C:
+				zerolog.Ctx(ctx).Warn().
+					Time("started_at", startedAt).
+					Msg("Telegram update handling is taking long")
+				if time.Since(startedAt) > 3*time.Minute && !bridgeStateUpdated {
+					bridgeStateUpdated = true
+					tc.userLogin.BridgeState.Send(status.BridgeState{
+						StateEvent: status.StateUnknownError,
+						Error:      updateHandlerStuck,
+						Message:    "Processing messages from Telegram is stuck",
+					})
+				}
+			case err = <-doneChan:
+				break waitLoop
 			}
-		case err := <-doneChan:
-			if bridgeStateUpdated && tc.userLogin.BridgeState.GetPrevUnsent().Error == updateHandlerStuck {
-				tc.userLogin.BridgeState.Send(status.BridgeState{
-					StateEvent: status.StateConnected,
-					Info: map[string]any{
-						"update_reason": "finished processing slow update",
-					},
-				})
-			}
-			if errors.Is(err, ErrChatInfoUnavailable) {
-				zerolog.Ctx(ctx).Warn().Err(err).Msg("Update handling failed due to chat info fetch error")
-				return nil
-			} else if tgErr, ok := tgerr.As(err); ok && tgErr.Code >= 400 && tgErr.Code < 500 && tgErr.Code != 420 && !auth.IsUnauthorized(err) {
-				zerolog.Ctx(ctx).Warn().Err(err).Msg("Update handling failed due to Telegram API error")
-				return nil
-			}
-			return err
 		}
+		ticker.Stop()
+		if bridgeStateUpdated && tc.userLogin.BridgeState.GetPrevUnsent().Error == updateHandlerStuck {
+			tc.userLogin.BridgeState.Send(status.BridgeState{
+				StateEvent: status.StateConnected,
+				Info: map[string]any{
+					"update_reason": "finished processing slow update",
+				},
+			})
+		}
+		if auth.IsSimBindRequired(err) {
+			tc.onSimBindRequired(err)
+			zerolog.Ctx(ctx).Warn().
+				Err(err).
+				Dur("retry_in", simBindRetryDelay).
+				Msg("Update handling paused while SIM binding is required")
+			timer := time.NewTimer(simBindRetryDelay)
+			simBindRetryDelay = min(simBindRetryDelay*2, time.Minute)
+			select {
+			case <-timer.C:
+				continue
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
+		}
+		if errors.Is(err, ErrChatInfoUnavailable) {
+			zerolog.Ctx(ctx).Warn().Err(err).Msg("Update handling failed due to chat info fetch error")
+			return nil
+		} else if tgErr, ok := tgerr.As(err); ok && tgErr.Code >= 400 && tgErr.Code < 500 && tgErr.Code != 420 && !auth.IsUnauthorized(err) {
+			zerolog.Ctx(ctx).Warn().Err(err).Msg("Update handling failed due to Telegram API error")
+			return nil
+		}
+		return err
 	}
 }
 
@@ -1116,6 +1139,9 @@ func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.Up
 		return tc.onNotifySettings(ctx, e, update)
 	case *tg.UpdatePinnedDialogs:
 		return tc.onPinnedDialogs(ctx, e, update)
+	case *tg.UpdateSimBindState:
+		tc.applySimBindState(update.State, nil)
+		return nil
 	case *tg.UpdateChatDefaultBannedRights:
 		return tc.onChatDefaultBannedRights(ctx, e, update)
 	case *tg.UpdatePeerBlocked:

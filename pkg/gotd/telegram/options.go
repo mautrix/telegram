@@ -51,7 +51,8 @@ type Options struct {
 	// OnSession will be called when the session is established.
 	OnSession func()
 	// OnAuthError will be called when there is an auth error.
-	OnAuthError func(error)
+	OnAuthError       func(error)
+	OnSimBindRequired func(error)
 	// OnConnected will be called when the connection has been established and
 	// the user has been fetched successfully.
 	OnConnected func(*tg.User)

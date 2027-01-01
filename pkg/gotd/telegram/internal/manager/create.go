@@ -18,14 +18,15 @@ type SetupCallback = func(ctx context.Context, invoker tg.Invoker) error
 
 // ConnOptions is a Telegram client connection options.
 type ConnOptions struct {
-	DC          int
-	Test        bool
-	Device      DeviceConfig
-	Handler     Handler
-	Setup       SetupCallback
-	OnDead      func()
-	OnAuthError func(error)
-	Backoff     func(ctx context.Context) backoff.BackOff
+	DC                int
+	Test              bool
+	Device            DeviceConfig
+	Handler           Handler
+	Setup             SetupCallback
+	OnDead            func()
+	OnAuthError       func(error)
+	OnSimBindRequired func(error)
+	Backoff           func(ctx context.Context) backoff.BackOff
 }
 
 func defaultBackoff(c clock.Clock) func(ctx context.Context) backoff.BackOff {
@@ -88,6 +89,8 @@ func CreateConn(
 	opts.OnError = func(err error) {
 		if auth.IsUnauthorized(err) && connOpts.OnAuthError != nil {
 			connOpts.OnAuthError(err)
+		} else if auth.IsSimBindRequired(err) && connOpts.OnSimBindRequired != nil {
+			connOpts.OnSimBindRequired(err)
 		}
 	}
 	conn.proto = mtproto.New(create, opts)

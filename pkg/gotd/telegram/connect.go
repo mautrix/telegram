@@ -28,8 +28,12 @@ func (c *Client) runUntilRestart(ctx context.Context) error {
 			// See https://core.telegram.org/api/updates#subscribing-to-updates.
 			self, err := c.Self(ctx)
 			if err != nil {
-				// Ignore unauthorized errors.
-				if !auth.IsUnauthorized(err) {
+				if auth.IsSimBindRequired(err) {
+					c.log.Warn("Got SIM_BIND_REQUIRED on self", zap.Error(err))
+					if c.onSimBindRequired != nil {
+						c.onSimBindRequired(err)
+					}
+				} else if !auth.IsUnauthorized(err) {
 					c.log.Warn("Got error on self", zap.Error(err))
 				} else if c.onAuthError != nil {
 					c.onAuthError(err)
