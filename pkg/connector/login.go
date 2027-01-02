@@ -129,7 +129,7 @@ func telegramRespError(ctx context.Context, err error) error {
 }
 
 func isFloodError(tgErr *tgerr.Error) bool {
-	return tgErr.Code == 420 || strings.HasSuffix(tgErr.Type, "_FLOOD")
+	return (tgErr.Code == 420 && tgErr.Type != tg.ErrFrozenMethodInvalid) || strings.HasSuffix(tgErr.Type, "_FLOOD")
 }
 
 func loginErrorKind(tgErr *tgerr.Error) mautrix.LoginErrorKind {
@@ -140,7 +140,8 @@ func loginErrorKind(tgErr *tgerr.Error) mautrix.LoginErrorKind {
 	case "PHONE_NUMBER_INVALID", "PHONE_CODE_INVALID", "PHONE_CODE_EMPTY", "PHONE_CODE_EXPIRED",
 		"PASSWORD_HASH_INVALID", "ACCESS_TOKEN_INVALID", "ACCESS_TOKEN_EXPIRED":
 		return mautrix.LoginErrorKindUserInput
-	case "PHONE_NUMBER_BANNED", "PHONE_NUMBER_UNOCCUPIED", "USER_DEACTIVATED", "USER_DEACTIVATED_BAN":
+	case "PHONE_NUMBER_BANNED", "PHONE_NUMBER_UNOCCUPIED", "USER_DEACTIVATED", "USER_DEACTIVATED_BAN",
+		tg.ErrFrozenMethodInvalid:
 		return mautrix.LoginErrorKindUserAccount
 	default:
 		return ""

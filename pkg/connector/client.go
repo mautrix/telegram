@@ -47,6 +47,7 @@ import (
 	"go.mau.fi/mautrix-telegram/pkg/connector/matrixfmt"
 	"go.mau.fi/mautrix-telegram/pkg/connector/store"
 	"go.mau.fi/mautrix-telegram/pkg/connector/telegramfmt"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/bin"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/pool"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/rpc"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram"
@@ -62,6 +63,19 @@ var (
 	ErrChatInfoUnavailable = errors.New("failed to get chat info")
 )
 
+const (
+	accountFrozen status.BridgeStateErrorCode = "tg-account-frozen"
+
+	freezeCheckCooldown   = time.Minute
+	freezeRecheckInterval = time.Hour
+)
+
+type accountFreezeState struct {
+	sinceDate int64
+	untilDate int64
+	appealURL string
+}
+
 func init() {
 	status.BridgeStateHumanErrors.Update(status.BridgeStateErrorMap{
 		"tg-client-dead":        "Disconnected from Telegram, reconnecting",
@@ -70,6 +84,7 @@ func init() {
 		"tg-logged-out":         "You were logged out of Telegram. Relogin to continue using the bridge.",
 		"tg-not-logged-in":      "You're not logged into Telegram. Relogin to continue using the bridge.",
 		"tg-user-deactivated":   "Your Telegram account was deleted or banned.",
+		accountFrozen:           "Your Telegram account is frozen. Open Telegram to appeal the restriction.",
 	})
 }
 
@@ -104,6 +119,7 @@ type TelegramClient struct {
 	appConfigLock sync.Mutex
 	appConfig     map[string]any
 	appConfigHash int
+	appConfigGen  uint64
 
 	availableReactionsLock    sync.Mutex
 	availableReactions        exmaps.Set[string]
@@ -128,8 +144,14 @@ type TelegramClient struct {
 	resolvePhoneLock sync.Mutex
 	lastResolvePhone time.Time
 
-	dcTransferLock sync.Mutex
-	checkingAuth   atomic.Bool
+	dcTransferLock     sync.Mutex
+	checkingAuth       atomic.Bool
+	frozenState        atomic.Pointer[accountFreezeState]
+	checkingFreeze     atomic.Bool
+	freezePending      atomic.Bool
+	freezeSendConn     atomic.Bool
+	freezeLastCheck    atomic.Int64
+	freezeErrLastCheck atomic.Int64
 
 	fetchMessagesSema *semaphore.Weighted
 
@@ -265,6 +287,17 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		PingInterval:         time.Duration(tc.Config.Ping.IntervalSeconds) * time.Second,
 		Device:               tc.deviceConfig(),
 		DCList:               tc.Config.DCList(),
+		Middlewares: []telegram.Middleware{
+			telegram.MiddlewareFunc(func(next tg.Invoker) telegram.InvokeFunc {
+				return func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
+					err := next.Invoke(ctx, input, output)
+					if tg.IsFrozenMethodInvalid(err) || tg.IsFrozenParticipantMissing(err) {
+						client.onFrozenError()
+					}
+					return err
+				}
+			}),
+		},
 	})
 
 	client.telegramFmtParams = &telegramfmt.FormatParams{
@@ -499,6 +532,12 @@ func (tc *TelegramClient) sendBadCredentialsOrUnknownError(err error) {
 }
 
 func (tc *TelegramClient) onPing() {
+	if tc.isFrozen() {
+		if time.Now().Unix()-tc.freezeLastCheck.Load() >= int64(freezeRecheckInterval.Seconds()) {
+			tc.triggerFreezeRefresh(false)
+		}
+		return
+	}
 	prev := tc.userLogin.BridgeState.GetPrev()
 	if prev.StateEvent == status.StateConnected || prev.Error == updateHandlerStuck || prev.Error == getDifferenceStuck {
 		return
@@ -580,6 +619,174 @@ func (tc *TelegramClient) updateRemoteProfile(ctx context.Context, self *tg.User
 	return false
 }
 
+func (tc *TelegramClient) isFrozen() bool {
+	return tc.frozenState.Load() != nil
+}
+
+func parseFreezeState(cfg map[string]any) *accountFreezeState {
+	if cfg == nil {
+		return nil
+	}
+	since, _ := cfg["freeze_since_date"].(float64)
+	if since <= 0 {
+		return nil
+	}
+	until, _ := cfg["freeze_until_date"].(float64)
+	appealURL, _ := cfg["freeze_appeal_url"].(string)
+	return &accountFreezeState{
+		sinceDate: int64(since),
+		untilDate: int64(until),
+		appealURL: appealURL,
+	}
+}
+
+func frozenBridgeState(fs accountFreezeState) status.BridgeState {
+	info := map[string]any{
+		"freeze_since_date": fs.sinceDate,
+	}
+	if fs.untilDate > 0 {
+		info["freeze_until_date"] = fs.untilDate
+	}
+	if fs.appealURL != "" {
+		info["freeze_appeal_url"] = fs.appealURL
+	}
+	return status.BridgeState{
+		StateEvent: status.StateBadCredentials,
+		Error:      accountFrozen,
+		UserAction: status.UserActionOpenNative,
+		Info:       info,
+	}
+}
+
+func (tc *TelegramClient) sendConnectedOrFrozenState(info map[string]any) {
+	if fs := tc.frozenState.Load(); fs != nil {
+		tc.userLogin.BridgeState.Send(frozenBridgeState(*fs))
+		return
+	}
+	tc.userLogin.BridgeState.Send(status.BridgeState{
+		StateEvent: status.StateConnected,
+		Info:       info,
+	})
+}
+
+func (tc *TelegramClient) sendConnectedOnConnect() {
+	if !tc.metadata.Session.HasAuthKey() {
+		return
+	}
+	prev := tc.userLogin.BridgeState.GetPrevUnsent()
+	if prev.Error == updateHandlerStuck || prev.Error == getDifferenceStuck {
+		return
+	}
+	tc.sendConnectedOrFrozenState(nil)
+}
+
+func (tc *TelegramClient) onFrozenError() {
+	if tc.metadata.IsBot {
+		return
+	}
+	if tc.isFrozen() && tc.userLogin.BridgeState.GetPrevUnsent().Error == accountFrozen {
+		return
+	}
+	now := time.Now().Unix()
+	prev := tc.freezeErrLastCheck.Load()
+	if now-prev < int64(freezeCheckCooldown.Seconds()) || !tc.freezeErrLastCheck.CompareAndSwap(prev, now) {
+		return
+	}
+	tc.triggerFreezeRefresh(false)
+}
+
+func (tc *TelegramClient) triggerFreezeRefresh(sendConnected bool) {
+	if tc.metadata.IsBot || tc.clientCtx == nil || tc.clientCtx.Err() != nil {
+		return
+	}
+	if sendConnected {
+		tc.freezeSendConn.Store(true)
+	}
+	tc.freezePending.Store(true)
+	if !tc.checkingFreeze.CompareAndSwap(false, true) {
+		return
+	}
+	clientCtx := tc.clientCtx
+	go func() {
+		for {
+			for clientCtx.Err() == nil && tc.freezePending.Swap(false) {
+				tc.refreshFreezeState(clientCtx, tc.freezeSendConn.Swap(false))
+			}
+			tc.checkingFreeze.Store(false)
+			if clientCtx.Err() != nil || !tc.freezePending.Load() || !tc.checkingFreeze.CompareAndSwap(false, true) {
+				return
+			}
+		}
+	}()
+}
+
+func (tc *TelegramClient) refreshFreezeState(clientCtx context.Context, sendConnected bool) {
+	if tc.metadata.IsBot || clientCtx == nil || clientCtx.Err() != nil {
+		return
+	}
+	tc.freezeLastCheck.Store(time.Now().Unix())
+	ctx, cancel := context.WithTimeout(tc.userLogin.Log.WithContext(clientCtx), 30*time.Second)
+	defer cancel()
+
+	cfg, err := tc.getAppConfig(ctx, true)
+	if clientCtx.Err() != nil || auth.IsUnauthorized(err) || !tc.metadata.Session.HasAuthKey() {
+		return
+	}
+	if err != nil {
+		tc.userLogin.Log.Warn().Err(err).Msg("Failed to fetch app config to check freeze state")
+		if sendConnected {
+			tc.sendConnectedOnConnect()
+		}
+		return
+	}
+	tc.applyFreezeState(clientCtx, parseFreezeState(cfg), sendConnected)
+}
+
+func (tc *TelegramClient) applyFreezeState(clientCtx context.Context, newState *accountFreezeState, sendConnected bool) {
+	if clientCtx == nil || clientCtx.Err() != nil || !tc.metadata.Session.HasAuthKey() {
+		return
+	}
+	oldState := tc.frozenState.Swap(newState)
+	if newState != nil {
+		changed := oldState == nil || *oldState != *newState
+		if changed || sendConnected || tc.userLogin.BridgeState.GetPrevUnsent().Error != accountFrozen {
+			tc.userLogin.BridgeState.Send(frozenBridgeState(*newState))
+		}
+		return
+	}
+	if oldState != nil {
+		tc.userLogin.Log.Info().Msg("Telegram account freeze cleared")
+		tc.userLogin.BridgeState.Send(status.BridgeState{
+			StateEvent: status.StateConnected,
+			Info: map[string]any{
+				"update_reason": "account unfrozen",
+			},
+		})
+		tc.notifyDefaultsLock.Lock()
+		tc.notifyDefaultsRetryAt = time.Time{}
+		tc.notifyDefaultsLock.Unlock()
+		go tc.loadNotifyDefaults(tc.userLogin.Log.WithContext(clientCtx))
+		if tc.reactionCapsStale.CompareAndSwap(true, false) {
+			go tc.resendCapabilities(tc.userLogin.Log.WithContext(clientCtx))
+		}
+		return
+	}
+	if sendConnected {
+		tc.sendConnectedOnConnect()
+	}
+}
+
+func (tc *TelegramClient) loadNotifyDefaults(ctx context.Context) {
+	if tc.metadata.IsBot || tc.isFrozen() {
+		return
+	}
+	for _, scope := range []tg.InputNotifyPeerClass{&tg.InputNotifyUsers{}, &tg.InputNotifyChats{}, &tg.InputNotifyBroadcasts{}} {
+		if tc.getNotifyDefaults(ctx, scope) == nil && tc.isFrozen() {
+			return
+		}
+	}
+}
+
 func (tc *TelegramClient) onConnected(self *tg.User) {
 	log := tc.userLogin.Log
 	ctx := log.WithContext(tc.main.Bridge.BackgroundCtx)
@@ -593,7 +800,11 @@ func (tc *TelegramClient) onConnected(self *tg.User) {
 	}
 
 	tc.updateRemoteProfile(ctx, self, ghost)
-	tc.userLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+	if tc.metadata.IsBot {
+		tc.userLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+		return
+	}
+	tc.triggerFreezeRefresh(true)
 }
 
 func (tc *TelegramClient) onTransfer(ctx context.Context, _ *telegram.Client, fn func(context.Context) error) error {
@@ -638,6 +849,9 @@ func (tc *TelegramClient) Connect(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	tc.clientCtx = ctx
 	tc.clientCancel = cancel
+	tc.frozenState.Store(nil)
+	tc.freezeLastCheck.Store(0)
+	tc.freezeErrLastCheck.Store(0)
 	tc.clientDone.Clear()
 	tc.clientInitialized.Clear()
 	tc.resolver.reset()
@@ -651,11 +865,7 @@ func (tc *TelegramClient) runInBackground(ctx context.Context) {
 		clear(tc.notifyDefaults)
 		tc.notifyDefaultsRetryAt = time.Time{}
 		tc.notifyDefaultsLock.Unlock()
-		if !tc.metadata.IsBot {
-			for _, scope := range []tg.InputNotifyPeerClass{&tg.InputNotifyUsers{}, &tg.InputNotifyChats{}, &tg.InputNotifyBroadcasts{}} {
-				tc.getNotifyDefaults(ctx, scope)
-			}
-		}
+		tc.loadNotifyDefaults(ctx)
 		tc.clientInitialized.Set()
 		if tc.reactionCapsStale.CompareAndSwap(true, false) {
 			go tc.resendCapabilities(ctx)

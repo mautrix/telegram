@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
@@ -272,14 +271,14 @@ func directMediaError(err error) error {
 	}
 	var mapped mautrix.RespError
 	switch {
-	case tgErr.Code == 420 || strings.HasSuffix(tgErr.Type, "_FLOOD"):
+	case isFloodError(tgErr):
 		mapped = mautrix.MLimitExceeded.WithMessage("Telegram is rate limiting media downloads").WithCanRetry(true)
 		if wait, ok := tgerr.AsFloodWait(err); ok && wait > 0 {
 			mapped = mapped.
 				WithExtraField("retry_after_ms", wait.Milliseconds()).
 				WithExtraHeader("Retry-After", strconv.Itoa(int(wait.Seconds())))
 		}
-	case tgErr.Code == http.StatusUnauthorized || tgErr.Code == http.StatusForbidden:
+	case tgErr.Code == http.StatusUnauthorized || tgErr.Code == http.StatusForbidden || tg.IsFrozenMethodInvalid(err):
 		mapped = mautrix.MForbidden.WithMessage("Telegram denied access to the media")
 	case tgErr.Code == http.StatusBadRequest || tgErr.Code == http.StatusNotFound || tgErr.Code == http.StatusNotAcceptable:
 		mapped = errMediaNotAvailable

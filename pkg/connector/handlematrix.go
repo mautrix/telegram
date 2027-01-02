@@ -482,7 +482,9 @@ func (tc *TelegramClient) humaniseSendError(err error) error {
 		tg.IsChannelPrivate(err),
 		tg.IsInputUserDeactivated(err),
 		tg.IsMessageDeleteForbidden(err),
-		tg.IsMessageAuthorRequired(err):
+		tg.IsMessageAuthorRequired(err),
+		tg.IsFrozenMethodInvalid(err),
+		tg.IsFrozenParticipantMissing(err):
 		status = status.WithErrorReason(event.MessageStatusNoPermission)
 	case tg.IsMessageEmpty(err),
 		tg.IsMessageTooLong(err),
