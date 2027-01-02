@@ -283,10 +283,16 @@ func (tc *TelegramClient) getChannelParticipants(ctx context.Context, req *tg.Ch
 	return APICallWithUpdates(ctx, tc, func() (*tg.ChannelsChannelParticipants, error) {
 		var p tg.ChannelsChannelParticipantsClass
 		var err error
-		retry := true
-		for attempts := 0; retry && attempts < 5; attempts++ {
+		for attempts := 0; ; attempts++ {
 			p, err = tc.client.API().ChannelsGetParticipants(ctx, req)
+			if attempts >= 4 {
+				break
+			}
+			var retry bool
 			retry, err = tgerr.FloodWait(ctx, err, tgerr.FloodWaitWithMaxDuration(time.Minute))
+			if !retry {
+				break
+			}
 		}
 		if err != nil {
 			return nil, err
@@ -381,27 +387,95 @@ type cachedChannelMembers struct {
 	fetchedAt time.Time
 }
 
-func (tc *TelegramClient) fillTopicMembers(ctx context.Context, channelID int64, mfm *memberFetchMeta, info *bridgev2.ChatMemberList) error {
+type topicMembersCall struct {
+	done   chan struct{}
+	cached cachedChannelMembers
+	err    error
+}
+
+func (tc *TelegramClient) refreshTopicMembers(ctx context.Context, channelID int64, mfm *memberFetchMeta, info *bridgev2.ChatMemberList) error {
+	fetched := &bridgev2.ChatMemberList{
+		MemberMap:        bridgev2.ChatMemberMap{},
+		TotalMemberCount: info.TotalMemberCount,
+	}
+	if err := tc.fillChannelMembers(ctx, mfm, fetched); err != nil {
+		return err
+	}
+	cached := cachedChannelMembers{members: fetched.MemberMap, isFull: fetched.IsFull, fetchedAt: time.Now()}
 	tc.topicMembersLock.Lock()
-	defer tc.topicMembersLock.Unlock()
-	cached, ok := tc.topicMembers[channelID]
-	if !ok || time.Since(cached.fetchedAt) > 10*time.Minute {
+	if tc.topicMembers == nil {
+		tc.topicMembers = make(map[int64]cachedChannelMembers)
+	}
+	tc.topicMembers[channelID] = cached
+	tc.topicMembersLock.Unlock()
+	maps.Copy(info.MemberMap, cached.members)
+	info.IsFull = cached.isFull
+	return nil
+}
+
+func (tc *TelegramClient) fillTopicMembers(ctx context.Context, channelID int64, mfm *memberFetchMeta, info *bridgev2.ChatMemberList) error {
+	for {
+		tc.topicMembersLock.Lock()
+		if cached, ok := tc.topicMembers[channelID]; ok && time.Since(cached.fetchedAt) <= 10*time.Minute {
+			tc.topicMembersLock.Unlock()
+			maps.Copy(info.MemberMap, cached.members)
+			info.IsFull = cached.isFull
+			return nil
+		}
+		if call, ok := tc.topicMembersInFlight[channelID]; ok {
+			tc.topicMembersLock.Unlock()
+			select {
+			case <-call.done:
+				if call.err != nil {
+					if ctx.Err() == nil && (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) {
+						continue
+					}
+					return call.err
+				}
+				maps.Copy(info.MemberMap, call.cached.members)
+				info.IsFull = call.cached.isFull
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		call := &topicMembersCall{done: make(chan struct{})}
+		if tc.topicMembersInFlight == nil {
+			tc.topicMembersInFlight = make(map[int64]*topicMembersCall)
+		}
+		tc.topicMembersInFlight[channelID] = call
+		tc.topicMembersLock.Unlock()
+
 		fetched := &bridgev2.ChatMemberList{
 			MemberMap:        bridgev2.ChatMemberMap{},
 			TotalMemberCount: info.TotalMemberCount,
 		}
-		if err := tc.fillChannelMembers(ctx, mfm, fetched); err != nil {
+		err := tc.fillChannelMembers(ctx, mfm, fetched)
+		var cached cachedChannelMembers
+		if err == nil {
+			cached = cachedChannelMembers{members: fetched.MemberMap, isFull: fetched.IsFull, fetchedAt: time.Now()}
+		}
+
+		tc.topicMembersLock.Lock()
+		delete(tc.topicMembersInFlight, channelID)
+		if err == nil {
+			if tc.topicMembers == nil {
+				tc.topicMembers = make(map[int64]cachedChannelMembers)
+			}
+			tc.topicMembers[channelID] = cached
+		}
+		call.cached = cached
+		call.err = err
+		close(call.done)
+		tc.topicMembersLock.Unlock()
+
+		if err != nil {
 			return err
 		}
-		cached = cachedChannelMembers{members: fetched.MemberMap, isFull: fetched.IsFull, fetchedAt: time.Now()}
-		if tc.topicMembers == nil {
-			tc.topicMembers = make(map[int64]cachedChannelMembers)
-		}
-		tc.topicMembers[channelID] = cached
+		maps.Copy(info.MemberMap, cached.members)
+		info.IsFull = cached.isFull
+		return nil
 	}
-	maps.Copy(info.MemberMap, cached.members)
-	info.IsFull = cached.isFull
-	return nil
 }
 
 type userLocalDialog interface {
@@ -776,7 +850,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 			return nil, err
 		}
 		if mfm.IsForum {
-			err = tc.fillTopicMembers(ctx, id, mfm, info.Members)
+			err = tc.refreshTopicMembers(ctx, id, mfm, info.Members)
 		} else {
 			err = tc.fillChannelMembers(ctx, mfm, info.Members)
 		}

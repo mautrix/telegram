@@ -439,7 +439,7 @@ func (tc *TelegramClient) syncNormalDialog(
 				return nil
 			}
 			if channel.Forum {
-				err = tc.fillTopicMembers(ctx, channel.ID, mfm, chatInfo.Members)
+				err = tc.refreshTopicMembers(ctx, channel.ID, mfm, chatInfo.Members)
 				forum = channel
 			} else {
 				err = tc.fillChannelMembers(ctx, mfm, chatInfo.Members)

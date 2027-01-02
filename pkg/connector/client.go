@@ -133,8 +133,9 @@ type TelegramClient struct {
 
 	fetchMessagesSema *semaphore.Weighted
 
-	topicMembersLock sync.Mutex
-	topicMembers     map[int64]cachedChannelMembers
+	topicMembersLock     sync.Mutex
+	topicMembers         map[int64]cachedChannelMembers
+	topicMembersInFlight map[int64]*topicMembersCall
 
 	notifyDefaultsLock    sync.Mutex
 	notifyDefaults        map[uint32]*tg.PeerNotifySettings
