@@ -194,7 +194,11 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 			}
 			chatInfo, mfm, err := tc.wrapChatInfo(portal.ID, chatInfoClass)
 			if err == nil && portal.MXID == "" {
-				err = tc.fillChannelMembers(ctx, mfm, chatInfo.Members)
+				if mfm.IsForum {
+					err = tc.fillTopicMembers(ctx, update.ChannelID, mfm, chatInfo.Members, interactiveParticipantsMaxFloodWait, true)
+				} else {
+					err = tc.fillChannelMembers(ctx, mfm, chatInfo.Members, interactiveParticipantsMaxFloodWait)
+				}
 			}
 			if err != nil {
 				return nil, fmt.Errorf("%w: %w", ErrChatInfoUnavailable, err)

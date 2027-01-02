@@ -20,6 +20,7 @@ package connector
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
@@ -383,6 +384,26 @@ func (tc *TelegramClient) syncNormalDialog(
 	if err != nil {
 		return err
 	}
+	topMessage := messages[ids.MakeMessageID(dialog.Peer, dialog.TopMessage)]
+	if portal.MXID == "" {
+		if topMessage == nil {
+			if dialog.TopMessage == 0 {
+				log.Debug().Msg("Not syncing portal because there are no messages")
+				return nil
+			}
+			log.Warn().Msg("TopMessage of dialog not in messages map")
+		} else if topMessage.TypeID() == tg.MessageServiceTypeID {
+			action := topMessage.(*tg.MessageService).Action
+			if action.TypeID() == tg.MessageActionContactSignUpTypeID || action.TypeID() == tg.MessageActionHistoryClearTypeID {
+				log.Debug().Str("action_type", action.TypeName()).Msg("Not syncing portal because it's a contact sign up or history clear")
+				return nil
+			}
+		}
+
+		if !allowCreate {
+			return nil
+		}
+	}
 	if dialog.UnreadCount == 0 && !dialog.UnreadMark {
 		portal.Metadata.(*PortalMetadata).ReadUpTo = dialog.TopMessage
 	}
@@ -438,12 +459,14 @@ func (tc *TelegramClient) syncNormalDialog(
 				log.Warn().Err(err).Msg("Failed to wrap channel info")
 				return nil
 			}
-			err = tc.fillChannelMembers(ctx, mfm, chatInfo.Members)
+			if channel.Forum {
+				err = tc.fillTopicMembers(ctx, channel.ID, mfm, chatInfo.Members, syncParticipantsMaxFloodWait, true)
+				forum = channel
+			} else {
+				err = tc.fillChannelMembers(ctx, mfm, chatInfo.Members, syncParticipantsMaxFloodWait)
+			}
 			if err != nil {
 				log.Err(err).Msg("Failed to get channel members")
-			}
-			if channel.Forum {
-				forum = channel
 			}
 		case *tg.ChannelForbidden:
 			log.Debug().
@@ -455,28 +478,6 @@ func (tc *TelegramClient) syncNormalDialog(
 				Int64("channel_id", peer.ChannelID).
 				Type("channel_type", channel).
 				Msg("Not syncing portal because channel type is unsupported")
-			return nil
-		}
-	}
-
-	topMessage := messages[ids.MakeMessageID(dialog.Peer, dialog.TopMessage)]
-	if portal.MXID == "" {
-		// Check what the latest message is
-		if topMessage == nil {
-			if dialog.TopMessage == 0 {
-				log.Debug().Msg("Not syncing portal because there are no messages")
-				return nil
-			}
-			log.Warn().Msg("TopMessage of dialog not in messages map")
-		} else if topMessage.TypeID() == tg.MessageServiceTypeID {
-			action := topMessage.(*tg.MessageService).Action
-			if action.TypeID() == tg.MessageActionContactSignUpTypeID || action.TypeID() == tg.MessageActionHistoryClearTypeID {
-				log.Debug().Str("action_type", action.TypeName()).Msg("Not syncing portal because it's a contact sign up or history clear")
-				return nil
-			}
-		}
-
-		if !allowCreate {
 			return nil
 		}
 	}
@@ -563,14 +564,19 @@ func (tc *TelegramClient) syncNormalDialog(
 		}
 	}
 	if forum != nil && !tc.metadata.IsBot {
-		if err = tc.syncForumTopics(ctx, forum.AsInputPeer(), 0); err != nil {
+		if err = tc.syncForumTopics(ctx, forum.AsInputPeer(), 0, syncParticipantsMaxFloodWait); err != nil {
 			log.Err(err).Msg("Failed to sync forum topics")
 		}
 	}
 	return nil
 }
 
-func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPeerChannel, minTopMessage int, floodWaitOpts ...tgerr.FloodWaitOption) error {
+func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPeerChannel, minTopMessage int, maxFloodWait time.Duration) error {
+	var floodWaitOpts []tgerr.FloodWaitOption
+	if maxFloodWait < syncParticipantsMaxFloodWait {
+		floodWaitOpts = []tgerr.FloodWaitOption{tgerr.FloodWaitWithMaxDuration(maxFloodWait)}
+	}
+	memberMaxFloodWait := maxFloodWait
 	updateLimit := tc.main.Config.Sync.TopicUpdateLimit
 	createLimit := tc.main.Config.Sync.TopicCreateLimit
 	req := tg.MessagesGetForumTopicsRequest{Peer: peer}
@@ -643,7 +649,7 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPee
 						return nil, fmt.Errorf("%w: %w", ErrChatInfoUnavailable, err)
 					}
 					tc.overrideChatInfoWithTopic(info, channel.ID, topic)
-					if err = tc.fillTopicMembers(ctx, channel.ID, mfm, info.Members); err != nil {
+					if err = tc.fillTopicMembers(ctx, channel.ID, mfm, info.Members, memberMaxFloodWait, false); err != nil {
 						zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
 					}
 					return info, nil
@@ -721,7 +727,7 @@ func (tc *TelegramClient) syncForumTopicsInBackground(ctx context.Context, chann
 		if channel, err := tc.getSingleChannel(ctx, channelID); err != nil {
 			log.Err(err).Msg("Failed to get channel to sync forum topics")
 		} else if channel.Forum && !channel.Left {
-			if err = tc.syncForumTopics(ctx, channel.AsInputPeer(), 0); err != nil {
+			if err = tc.syncForumTopics(ctx, channel.AsInputPeer(), 0, syncParticipantsMaxFloodWait); err != nil {
 				log.Err(err).Msg("Failed to sync forum topics")
 			}
 		}
