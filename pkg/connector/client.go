@@ -669,7 +669,7 @@ func (tc *TelegramClient) sendConnectedOrFrozenState(info map[string]any) {
 	})
 }
 
-func (tc *TelegramClient) sendConnectedOnConnect() {
+func (tc *TelegramClient) sendConnectedIfNotStuck(info map[string]any) {
 	if !tc.metadata.Session.HasAuthKey() {
 		return
 	}
@@ -677,7 +677,7 @@ func (tc *TelegramClient) sendConnectedOnConnect() {
 	if prev.Error == updateHandlerStuck || prev.Error == getDifferenceStuck {
 		return
 	}
-	tc.sendConnectedOrFrozenState(nil)
+	tc.sendConnectedOrFrozenState(info)
 }
 
 func (tc *TelegramClient) onFrozenError() {
@@ -735,7 +735,7 @@ func (tc *TelegramClient) refreshFreezeState(clientCtx context.Context, sendConn
 	if err != nil {
 		tc.userLogin.Log.Warn().Err(err).Msg("Failed to fetch app config to check freeze state")
 		if sendConnected {
-			tc.sendConnectedOnConnect()
+			tc.sendConnectedIfNotStuck(nil)
 		}
 		return
 	}
@@ -756,11 +756,8 @@ func (tc *TelegramClient) applyFreezeState(clientCtx context.Context, newState *
 	}
 	if oldState != nil {
 		tc.userLogin.Log.Info().Msg("Telegram account freeze cleared")
-		tc.userLogin.BridgeState.Send(status.BridgeState{
-			StateEvent: status.StateConnected,
-			Info: map[string]any{
-				"update_reason": "account unfrozen",
-			},
+		tc.sendConnectedIfNotStuck(map[string]any{
+			"update_reason": "account unfrozen",
 		})
 		tc.notifyDefaultsLock.Lock()
 		tc.notifyDefaultsRetryAt = time.Time{}
@@ -772,7 +769,7 @@ func (tc *TelegramClient) applyFreezeState(clientCtx context.Context, newState *
 		return
 	}
 	if sendConnected {
-		tc.sendConnectedOnConnect()
+		tc.sendConnectedIfNotStuck(nil)
 	}
 }
 
