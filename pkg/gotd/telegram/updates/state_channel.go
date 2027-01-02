@@ -28,9 +28,10 @@ type channelState struct {
 	out chan<- tracedUpdate
 
 	// Channel internalState.
-	pts         *sequenceBox
-	idleTimeout *time.Timer
-	diffTimeout time.Time
+	pts            *sequenceBox
+	idleTimeout    *time.Timer
+	diffTimeout    time.Time
+	diffRetryDelay time.Duration
 
 	// Immutable fields.
 	channelID  int64
@@ -220,6 +221,25 @@ func (s *channelState) applyPts(ctx context.Context, state int, updates []update
 }
 
 func (s *channelState) getDifference(ctx context.Context) error {
+	err := s.getDifferenceInner(ctx)
+	if err != nil {
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !s.isRemoved() && !isFatalError(err) {
+			if s.diffRetryDelay == 0 {
+				s.diffRetryDelay = 5 * time.Second
+			} else {
+				s.diffRetryDelay = min(s.diffRetryDelay*2, time.Minute)
+			}
+			if retryUntil := time.Now().Add(s.diffRetryDelay); retryUntil.After(s.diffTimeout) {
+				s.diffTimeout = retryUntil
+			}
+		}
+		return err
+	}
+	s.diffRetryDelay = 0
+	return nil
+}
+
+func (s *channelState) getDifferenceInner(ctx context.Context) error {
 	ctx, span := s.tracer.Start(ctx, "channelState.getDifference")
 	defer span.End()
 	s.pts.gaps.Clear()
@@ -258,6 +278,10 @@ func (s *channelState) getDifference(ctx context.Context) error {
 
 	switch diff := diff.(type) {
 	case *tg.UpdatesChannelDifference:
+		if seconds, ok := diff.GetTimeout(); ok {
+			s.diffTimeout = time.Now().Add(time.Second * time.Duration(seconds))
+		}
+
 		if len(diff.OtherUpdates) > 0 {
 			select {
 			case s.out <- tracedUpdate{
@@ -301,12 +325,9 @@ func (s *channelState) getDifference(ctx context.Context) error {
 		}
 
 		s.pts.SetState(diff.Pts, "updates.channelDifference")
-		if seconds, ok := diff.GetTimeout(); ok {
-			s.diffTimeout = time.Now().Add(time.Second * time.Duration(seconds))
-		}
-
 		if !diff.Final {
-			return s.getDifference(ctx)
+			s.diffRetryDelay = 0
+			return s.getDifferenceInner(ctx)
 		}
 
 		return nil
