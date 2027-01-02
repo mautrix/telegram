@@ -281,7 +281,13 @@ func (tc *TelegramClient) overrideChatInfoWithTopic(info *bridgev2.ChatInfo, cha
 
 func (tc *TelegramClient) getChannelParticipants(ctx context.Context, req *tg.ChannelsGetParticipantsRequest) (*tg.ChannelsChannelParticipants, error) {
 	return APICallWithUpdates(ctx, tc, func() (*tg.ChannelsChannelParticipants, error) {
-		p, err := tc.client.API().ChannelsGetParticipants(ctx, req)
+		var p tg.ChannelsChannelParticipantsClass
+		var err error
+		retry := true
+		for attempts := 0; retry && attempts < 5; attempts++ {
+			p, err = tc.client.API().ChannelsGetParticipants(ctx, req)
+			retry, err = tgerr.FloodWait(ctx, err, tgerr.FloodWaitWithMaxDuration(time.Minute))
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -769,7 +775,11 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 		if err != nil {
 			return nil, err
 		}
-		err = tc.fillChannelMembers(ctx, mfm, info.Members)
+		if mfm.IsForum {
+			err = tc.fillTopicMembers(ctx, id, mfm, info.Members)
+		} else {
+			err = tc.fillChannelMembers(ctx, mfm, info.Members)
+		}
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
 		}

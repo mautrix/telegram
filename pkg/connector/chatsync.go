@@ -438,12 +438,14 @@ func (tc *TelegramClient) syncNormalDialog(
 				log.Warn().Err(err).Msg("Failed to wrap channel info")
 				return nil
 			}
-			err = tc.fillChannelMembers(ctx, mfm, chatInfo.Members)
+			if channel.Forum {
+				err = tc.fillTopicMembers(ctx, channel.ID, mfm, chatInfo.Members)
+				forum = channel
+			} else {
+				err = tc.fillChannelMembers(ctx, mfm, chatInfo.Members)
+			}
 			if err != nil {
 				log.Err(err).Msg("Failed to get channel members")
-			}
-			if channel.Forum {
-				forum = channel
 			}
 		case *tg.ChannelForbidden:
 			log.Debug().
