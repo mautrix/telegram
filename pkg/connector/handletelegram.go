@@ -930,7 +930,7 @@ func (tc *TelegramClient) updateGhost(ctx context.Context, userID int64, user *t
 	ghost.UpdateInfo(ctx, userInfo)
 
 	if !user.Min && ghost.ID == tc.userID && tc.updateRemoteProfile(ctx, user, ghost) {
-		tc.userLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+		tc.sendConnectedOrFrozenState(nil)
 	}
 
 	return userInfo, nil
@@ -965,11 +965,8 @@ func (tc *TelegramClient) onDifferenceStuck(stuck bool, err error) {
 			},
 		})
 	} else if tc.userLogin.BridgeState.GetPrevUnsent().Error == getDifferenceStuck {
-		tc.userLogin.BridgeState.Send(status.BridgeState{
-			StateEvent: status.StateConnected,
-			Info: map[string]any{
-				"update_reason": "getting difference succeeded",
-			},
+		tc.sendConnectedOrFrozenState(map[string]any{
+			"update_reason": "getting difference succeeded",
 		})
 	}
 }
@@ -1023,17 +1020,14 @@ func (tc *TelegramClient) runWithStuckCheck(ctx context.Context, fn func() error
 			}
 		case err := <-doneChan:
 			if bridgeStateUpdated && tc.userLogin.BridgeState.GetPrevUnsent().Error == updateHandlerStuck {
-				tc.userLogin.BridgeState.Send(status.BridgeState{
-					StateEvent: status.StateConnected,
-					Info: map[string]any{
-						"update_reason": "finished processing slow update",
-					},
+				tc.sendConnectedOrFrozenState(map[string]any{
+					"update_reason": "finished processing slow update",
 				})
 			}
 			if errors.Is(err, ErrChatInfoUnavailable) {
 				zerolog.Ctx(ctx).Warn().Err(err).Msg("Update handling failed due to chat info fetch error")
 				return nil
-			} else if tgErr, ok := tgerr.As(err); ok && tgErr.Code >= 400 && tgErr.Code < 500 && tgErr.Code != 420 && !auth.IsUnauthorized(err) {
+			} else if tgErr, ok := tgerr.As(err); ok && tgErr.Code >= 400 && tgErr.Code < 500 && (tgErr.Code != 420 || tg.IsFrozenMethodInvalid(err)) && !auth.IsUnauthorized(err) {
 				zerolog.Ctx(ctx).Warn().Err(err).Msg("Update handling failed due to Telegram API error")
 				return nil
 			}
@@ -1135,7 +1129,11 @@ func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.Up
 		tc.appConfigLock.Lock()
 		tc.appConfig = nil
 		tc.appConfigHash = 0
+		tc.appConfigGen++
 		tc.appConfigLock.Unlock()
+		if tc.isFrozen() {
+			tc.triggerFreezeRefresh(false)
+		}
 		return nil
 	default:
 		zerolog.Ctx(ctx).Debug().Type("update_type", update).Msg("Unhandled update type")
@@ -1545,38 +1543,81 @@ func (tc *TelegramClient) inputPeerForPortalID(ctx context.Context, portalID net
 	}
 }
 
-func (tc *TelegramClient) getAppConfigCached(ctx context.Context) (map[string]any, error) {
+func (tc *TelegramClient) getAppConfig(ctx context.Context, force bool) (map[string]any, error) {
 	if tc.metadata.IsBot {
 		return nil, nil
 	}
-	tc.appConfigLock.Lock()
-	defer tc.appConfigLock.Unlock()
-	if tc.appConfig == nil {
-		cfg, err := tc.client.API().HelpGetAppConfig(ctx, tc.appConfigHash)
+	for range 2 {
+		tc.appConfigLock.Lock()
+		if !force && tc.appConfig != nil {
+			cfg := tc.appConfig
+			tc.appConfigLock.Unlock()
+			return cfg, nil
+		}
+		hash := tc.appConfigHash
+		gen := tc.appConfigGen
+		tc.appConfigLock.Unlock()
+
+		cfg, err := tc.client.API().HelpGetAppConfig(ctx, hash)
 		if err != nil {
 			return nil, err
 		}
-		appConfig, ok := cfg.(*tg.HelpAppConfig)
-		if !ok {
-			return nil, fmt.Errorf("failed to get app config: unexpected type %T", appConfig)
+		switch appConfig := cfg.(type) {
+		case *tg.HelpAppConfigNotModified:
+			tc.appConfigLock.Lock()
+			cached := tc.appConfig
+			genChanged := tc.appConfigGen != gen
+			tc.appConfigLock.Unlock()
+			if genChanged {
+				continue
+			}
+			if cached == nil {
+				return nil, fmt.Errorf("failed to get app config: unexpected not modified without cached config")
+			}
+			return cached, nil
+		case *tg.HelpAppConfig:
+			parsedConfig, err := tljson.Parse(appConfig.Config)
+			if err != nil {
+				return nil, err
+			}
+			parsedMap, ok := parsedConfig.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("failed to parse app config: unexpected type %T", parsedConfig)
+			}
+			tc.appConfigLock.Lock()
+			genChanged := tc.appConfigGen != gen
+			if !genChanged {
+				tc.appConfig = parsedMap
+				tc.appConfigHash = appConfig.Hash
+			}
+			tc.appConfigLock.Unlock()
+			if genChanged {
+				continue
+			}
+			return parsedMap, nil
+		default:
+			return nil, fmt.Errorf("failed to get app config: unexpected type %T", cfg)
 		}
-		parsedConfig, err := tljson.Parse(appConfig.Config)
-		if err != nil {
-			return nil, err
-		}
-		tc.appConfig, ok = parsedConfig.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("failed to parse app config: unexpected type %T", tc.appConfig)
-		}
-		tc.appConfigHash = appConfig.Hash
 	}
-	return tc.appConfig, nil
+	return nil, fmt.Errorf("failed to get app config: invalidated while fetching")
+}
+
+func (tc *TelegramClient) getAppConfigCached(ctx context.Context) (map[string]any, error) {
+	return tc.getAppConfig(ctx, false)
 }
 
 func (tc *TelegramClient) getAvailableReactionsForCapability(ctx context.Context) ([]string, bool) {
+	if tc.isFrozen() {
+		tc.reactionCapsStale.Store(true)
+		return tc.availableReactionsList, tc.isPremiumCache.Load()
+	}
 	_, err := tc.getAvailableReactions(ctx)
 	if err != nil {
-		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to get available reactions for capability listing")
+		if tg.IsFrozenMethodInvalid(err) {
+			zerolog.Ctx(ctx).Debug().Err(err).Msg("Skipping available reactions while account is frozen")
+		} else {
+			zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to get available reactions for capability listing")
+		}
 		tc.reactionCapsStale.Store(true)
 	}
 	return tc.availableReactionsList, tc.isPremiumCache.Load()

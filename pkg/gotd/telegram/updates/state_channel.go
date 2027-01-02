@@ -252,6 +252,10 @@ func (s *channelState) getDifference(ctx context.Context) error {
 				s.log.Error("SetChannelPts error (clear)", zap.Error(err))
 			}
 			s.stop(fmt.Errorf("%w: %w", ErrRemoveChannelState, err))
+		} else if tg.IsFrozenParticipantMissing(err) {
+			s.log.Debug("Channel inaccessible while account is frozen")
+			s.resetIdleTimerTo(time.Hour)
+			return nil
 		}
 		return errors.Wrap(err, "get channel difference")
 	}
@@ -380,11 +384,15 @@ func (s *channelState) getDifferenceLogger(ctx context.Context) {
 }
 
 func (s *channelState) resetIdleTimer() {
+	s.resetIdleTimerTo(channelIdleTimeout())
+}
+
+func (s *channelState) resetIdleTimerTo(dur time.Duration) {
 	if len(s.idleTimeout.C) > 0 {
 		<-s.idleTimeout.C
 	}
 
-	_ = s.idleTimeout.Reset(channelIdleTimeout())
+	_ = s.idleTimeout.Reset(dur)
 }
 
 func channelIdleTimeout() time.Duration {

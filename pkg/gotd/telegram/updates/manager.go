@@ -88,6 +88,8 @@ type AuthOptions struct {
 	OnStart func(ctx context.Context)
 }
 
+var errAccountFrozen = errors.New("account is frozen")
+
 type PtsAccessHashTuple struct {
 	Pts        int
 	AccessHash int64
@@ -106,6 +108,10 @@ func (m *Manager) checkParticipant(ctx context.Context, api API, userID, channel
 	if err != nil {
 		if tgerr.Is(err, tg.ErrChannelInvalid, tg.ErrChannelPrivate, tg.ErrUserNotParticipant) {
 			lg.Warn("Removing update state for channel after error", zap.Error(err))
+		} else if tg.IsFrozenMethodInvalid(err) {
+			return true, 0, errAccountFrozen
+		} else if tg.IsFrozenParticipantMissing(err) {
+			return true, 0, nil
 		} else if wait, ok := tgerr.AsFloodWait(err); ok {
 			lg.Warn("Flood wait checking channel membership", zap.Duration("wait", wait))
 			return true, wait + time.Second, nil
@@ -190,15 +196,19 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 		var floodWaitUntil time.Time
 		var totalFloodWait time.Duration
 		var floodWaited atomic.Bool
+		var frozen atomic.Bool
 		const maxFloodWait = 10 * time.Second
 		const maxTotalFloodWait = 30 * time.Second
 		checkGroup, checkCtx := errgroup.WithContext(ctx)
 		checkGroup.SetLimit(4)
 		for channelID, tuple := range channels {
-			if checkCtx.Err() != nil {
+			if checkCtx.Err() != nil || frozen.Load() {
 				break
 			}
 			checkGroup.Go(func() error {
+				if frozen.Load() {
+					return nil
+				}
 				locked := false
 				defer func() {
 					if locked {
@@ -212,7 +222,7 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 				var isMember bool
 				var err error
 				for attempt := 0; attempt < 2; attempt++ {
-					if checkCtx.Err() != nil {
+					if checkCtx.Err() != nil || frozen.Load() {
 						return nil
 					}
 					if locked {
@@ -228,6 +238,12 @@ func (m *Manager) Run(ctx context.Context, api API, userID int64, opt AuthOption
 					}
 					var wait time.Duration
 					isMember, wait, err = m.checkParticipant(checkCtx, api, userID, channelID, tuple.AccessHash)
+					if errors.Is(err, errAccountFrozen) {
+						if frozen.CompareAndSwap(false, true) {
+							lg.Warn("Account is frozen, skipping remaining channel membership checks")
+						}
+						return nil
+					}
 					if err != nil || wait == 0 {
 						break
 					}

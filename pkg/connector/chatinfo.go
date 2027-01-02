@@ -427,14 +427,18 @@ func (tc *TelegramClient) getNotifyDefaults(ctx context.Context, scope tg.InputN
 	tc.notifyDefaultsLock.Unlock()
 	if ok {
 		return settings
-	} else if time.Now().Before(retryAt) {
+	} else if time.Now().Before(retryAt) || tc.isFrozen() {
 		return nil
 	}
 	settings, err := tc.client.API().AccountGetNotifySettings(ctx, scope)
 	tc.notifyDefaultsLock.Lock()
 	defer tc.notifyDefaultsLock.Unlock()
 	if err != nil {
-		zerolog.Ctx(ctx).Err(err).Str("scope", scope.TypeName()).Msg("Failed to get default notification settings")
+		if tg.IsFrozenMethodInvalid(err) {
+			zerolog.Ctx(ctx).Debug().Err(err).Str("scope", scope.TypeName()).Msg("Skipping default notification settings while account is frozen")
+		} else {
+			zerolog.Ctx(ctx).Err(err).Str("scope", scope.TypeName()).Msg("Failed to get default notification settings")
+		}
 		wait, _ := tgerr.AsFloodWait(err)
 		tc.notifyDefaultsRetryAt = time.Now().Add(max(wait, time.Minute))
 		return nil
