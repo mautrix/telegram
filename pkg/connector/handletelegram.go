@@ -356,7 +356,12 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 		}
 
 		if len(msg.Reactions.Results) > 0 {
-			return tc.handleTelegramReactions(ctx, msg.PeerID, topicID, msg.ID, msg.Reactions, "updateNewMessage")
+			if err := tc.handleTelegramReactions(ctx, msg.PeerID, topicID, msg.ID, msg.Reactions, "updateNewMessage"); err != nil {
+				if ctx.Err() != nil {
+					return err
+				}
+				log.Err(err).Int("message_id", msg.ID).Msg("Failed to handle reactions on new message")
+			}
 		}
 		return nil
 	case *tg.MessageService:
@@ -1144,7 +1149,16 @@ func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.Up
 }
 
 func (tc *TelegramClient) onMessageReactions(ctx context.Context, update *tg.UpdateMessageReactions) error {
-	return tc.handleTelegramReactions(ctx, update.Peer, update.TopMsgID, update.MsgID, update.Reactions, "updateMessageReactions")
+	if err := tc.handleTelegramReactions(ctx, update.Peer, update.TopMsgID, update.MsgID, update.Reactions, "updateMessageReactions"); err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
+		zerolog.Ctx(ctx).Err(err).
+			Int("message_id", update.MsgID).
+			Stringer("peer_id", update.Peer).
+			Msg("Failed to handle message reactions update")
+	}
+	return nil
 }
 
 func (tc *TelegramClient) onBotMessageReaction(ctx context.Context, update *tg.UpdateBotMessageReaction) error {
