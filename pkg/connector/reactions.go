@@ -61,9 +61,8 @@ func (tc *TelegramClient) computeReactionsList(ctx context.Context, peer tg.Peer
 			return
 		} else if !msgReactions.CanSeeList {
 			log.Trace().Msg("Can't see full reaction list, using recent reactions")
-
-			// TODO remove redundant peer roundtrip, just add a peer -> input peer helper
 		} else if peer, _, err := tc.inputPeerForPortalID(ctx, tc.makePortalKeyFromPeer(peer, 0).ID); err != nil {
+			// TODO remove redundant peer roundtrip, just add a peer -> input peer helper
 			return nil, false, nil, fmt.Errorf("failed to get input peer: %w", err)
 		} else {
 			// TODO should calls to this be limited?
