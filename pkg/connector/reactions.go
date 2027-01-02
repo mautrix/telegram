@@ -29,6 +29,7 @@ import (
 
 	"go.mau.fi/mautrix-telegram/pkg/connector/emojis"
 	"go.mau.fi/mautrix-telegram/pkg/connector/ids"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram/auth"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tgerr"
 )
@@ -59,9 +60,10 @@ func (tc *TelegramClient) computeReactionsList(ctx context.Context, peer tg.Peer
 		} else if tc.metadata.IsBot {
 			// Can't fetch exact reaction senders as a bot
 			return
-
-			// TODO remove redundant peer roundtrip, just add a peer -> input peer helper
+		} else if !msgReactions.CanSeeList {
+			log.Trace().Msg("Can't see full reaction list, using recent reactions")
 		} else if peer, _, err := tc.inputPeerForPortalID(ctx, tc.makePortalKeyFromPeer(peer, 0).ID); err != nil {
+			// TODO remove redundant peer roundtrip, just add a peer -> input peer helper
 			return nil, false, nil, fmt.Errorf("failed to get input peer: %w", err)
 		} else {
 			// TODO should calls to this be limited?
@@ -70,9 +72,8 @@ func (tc *TelegramClient) computeReactionsList(ctx context.Context, peer tg.Peer
 					Peer: peer, ID: msgID, Limit: 100,
 				})
 			})
-			if wait, ok := tgerr.AsFloodWait(err); ok {
-				// Waiting here would stall update handling, so fall back to the recent reactions (a partial list).
-				log.Warn().Err(err).Stringer("wait", wait).Msg("Flood wait fetching reactions list, using recent reactions")
+			if _, ok := tgerr.As(err); ok && !auth.IsUnauthorized(err) {
+				log.Warn().Err(err).Msg("Failed to fetch reactions list, using recent reactions")
 			} else if err != nil {
 				return nil, false, nil, fmt.Errorf("failed to get reactions list: %w", err)
 			} else {
