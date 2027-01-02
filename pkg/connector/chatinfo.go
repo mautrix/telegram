@@ -159,7 +159,9 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.C
 			ownPL = anyonePowerLevel
 		}
 	case *tg.Channel:
-		mfm.Input = chat.AsInput()
+		if !chat.Monoforum {
+			mfm.Input = chat.AsInput()
+		}
 		mfm.IsBroadcast = chat.Broadcast
 		info.Name = &chat.Title
 		info.Members.TotalMemberCount = chat.ParticipantsCount
@@ -184,6 +186,7 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.C
 		if chat.Forum {
 			if topicID == ids.TopicIDSpaceRoom {
 				info.Type = ptr.Ptr(database.RoomTypeSpace)
+				mfm.Input = nil
 			} else if topicID == 0 {
 				isForumGeneral = true
 				info.Name = ptr.Ptr("#General - " + *info.Name)
@@ -279,9 +282,81 @@ func (tc *TelegramClient) overrideChatInfoWithTopic(info *bridgev2.ChatInfo, cha
 	}
 }
 
-func (tc *TelegramClient) getChannelParticipants(ctx context.Context, req *tg.ChannelsGetParticipantsRequest) (*tg.ChannelsChannelParticipants, error) {
+const (
+	syncParticipantsMaxFloodWait        = time.Minute
+	interactiveParticipantsMaxFloodWait = 5 * time.Second
+)
+
+func (tc *TelegramClient) waitForChannelParticipantsFloodWait(ctx context.Context, maxFloodWait time.Duration) error {
+	tc.channelParticipantsFloodWaitLock.Lock()
+	until := tc.channelParticipantsFloodWaitUntil
+	lastErr := tc.channelParticipantsFloodWaitErr
+	tc.channelParticipantsFloodWaitLock.Unlock()
+	wait := time.Until(until)
+	if wait <= 0 {
+		return nil
+	}
+	if maxFloodWait <= 0 || wait > maxFloodWait {
+		return fmt.Errorf("channel participants flood wait active (%s remaining): %w", wait.Round(time.Second), lastErr)
+	}
+	zerolog.Ctx(ctx).Warn().Dur("duration", wait).Msg("Waiting on flood wait")
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (tc *TelegramClient) getChannelParticipants(
+	ctx context.Context, req *tg.ChannelsGetParticipantsRequest, maxFloodWait time.Duration,
+) (*tg.ChannelsChannelParticipants, error) {
 	return APICallWithUpdates(ctx, tc, func() (*tg.ChannelsChannelParticipants, error) {
-		p, err := tc.client.API().ChannelsGetParticipants(ctx, req)
+		var p tg.ChannelsChannelParticipantsClass
+		var err error
+		for attempts := 0; attempts < 5; attempts++ {
+			if err = tc.waitForChannelParticipantsFloodWait(ctx, maxFloodWait); err != nil {
+				return nil, err
+			}
+			if err = tc.channelParticipantsSema.Acquire(ctx, 1); err != nil {
+				return nil, err
+			}
+			var skipped bool
+			func() {
+				defer tc.channelParticipantsSema.Release(1)
+				tc.channelParticipantsFloodWaitLock.Lock()
+				until := tc.channelParticipantsFloodWaitUntil
+				lastErr := tc.channelParticipantsFloodWaitErr
+				tc.channelParticipantsFloodWaitLock.Unlock()
+				if wait := time.Until(until); wait > 0 {
+					err = fmt.Errorf("channel participants flood wait active (%s remaining): %w", wait.Round(time.Second), lastErr)
+					skipped = true
+					return
+				}
+				p, err = tc.client.API().ChannelsGetParticipants(ctx, req)
+				if d, ok := tgerr.AsFloodWait(err); ok {
+					newUntil := time.Now().Add(d + time.Second)
+					tc.channelParticipantsFloodWaitLock.Lock()
+					if newUntil.After(tc.channelParticipantsFloodWaitUntil) {
+						tc.channelParticipantsFloodWaitUntil = newUntil
+						tc.channelParticipantsFloodWaitErr = err
+					}
+					tc.channelParticipantsFloodWaitLock.Unlock()
+				}
+			}()
+			if skipped {
+				continue
+			}
+			if err == nil {
+				break
+			}
+			d, isFlood := tgerr.AsFloodWait(err)
+			if !isFlood || attempts >= 4 || maxFloodWait <= 0 || d >= maxFloodWait {
+				break
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -290,15 +365,20 @@ func (tc *TelegramClient) getChannelParticipants(ctx context.Context, req *tg.Ch
 	})
 }
 
-func (tc *TelegramClient) fillChannelMembers(ctx context.Context, mfm *memberFetchMeta, info *bridgev2.ChatMemberList) error {
+func (tc *TelegramClient) fillChannelMembers(
+	ctx context.Context, mfm *memberFetchMeta, info *bridgev2.ChatMemberList, maxFloodWait time.Duration,
+) error {
 	if mfm.Input == nil || (mfm.IsBroadcast && !tc.main.Config.MemberList.SyncBroadcastChannels) {
 		return nil
 	} else if mfm.ParticipantsHidden {
 		if mfm.IsBroadcast {
 			return nil
 		}
-		err := tc.fillChannelAdmins(ctx, mfm.Input, info.MemberMap)
+		err := tc.fillChannelAdmins(ctx, mfm.Input, info.MemberMap, maxFloodWait)
 		if err != nil {
+			if _, ok := tgerr.AsFloodWait(err); ok {
+				return err
+			}
 			zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to get admins of channel with hidden participants")
 		}
 		return nil
@@ -310,7 +390,7 @@ func (tc *TelegramClient) fillChannelMembers(ctx context.Context, mfm *memberFet
 			Channel: mfm.Input,
 			Filter:  &tg.ChannelParticipantsRecent{},
 			Limit:   memberSyncLimit,
-		})
+		}, maxFloodWait)
 		if err != nil || participants == nil {
 			return err
 		}
@@ -329,7 +409,7 @@ func (tc *TelegramClient) fillChannelMembers(ctx context.Context, mfm *memberFet
 				Filter:  &tg.ChannelParticipantsSearch{},
 				Limit:   min(remaining, 200),
 				Offset:  offset,
-			})
+			}, maxFloodWait)
 			if err != nil || participants == nil {
 				return err
 			}
@@ -351,15 +431,17 @@ func (tc *TelegramClient) fillChannelMembers(ctx context.Context, mfm *memberFet
 	if info.IsFull {
 		return nil
 	}
-	return tc.fillChannelAdmins(ctx, mfm.Input, info.MemberMap)
+	return tc.fillChannelAdmins(ctx, mfm.Input, info.MemberMap, maxFloodWait)
 }
 
-func (tc *TelegramClient) fillChannelAdmins(ctx context.Context, input *tg.InputChannel, members bridgev2.ChatMemberMap) error {
+func (tc *TelegramClient) fillChannelAdmins(
+	ctx context.Context, input *tg.InputChannel, members bridgev2.ChatMemberMap, maxFloodWait time.Duration,
+) error {
 	admins, err := tc.getChannelParticipants(ctx, &tg.ChannelsGetParticipantsRequest{
 		Channel: input,
 		Filter:  &tg.ChannelParticipantsAdmins{},
 		Limit:   100,
-	})
+	}, maxFloodWait)
 	if err != nil || admins == nil {
 		return err
 	}
@@ -375,27 +457,115 @@ type cachedChannelMembers struct {
 	fetchedAt time.Time
 }
 
-func (tc *TelegramClient) fillTopicMembers(ctx context.Context, channelID int64, mfm *memberFetchMeta, info *bridgev2.ChatMemberList) error {
-	tc.topicMembersLock.Lock()
-	defer tc.topicMembersLock.Unlock()
-	cached, ok := tc.topicMembers[channelID]
-	if !ok || time.Since(cached.fetchedAt) > 10*time.Minute {
+type topicMembersCall struct {
+	done         chan struct{}
+	cached       cachedChannelMembers
+	err          error
+	maxFloodWait time.Duration
+}
+
+func (tc *TelegramClient) fillTopicMembers(
+	ctx context.Context,
+	channelID int64,
+	mfm *memberFetchMeta,
+	info *bridgev2.ChatMemberList,
+	maxFloodWait time.Duration,
+	forceRefresh bool,
+) error {
+	if mfm.Input == nil || (mfm.IsBroadcast && !tc.main.Config.MemberList.SyncBroadcastChannels) {
+		return nil
+	}
+	for {
+		tc.topicMembersLock.Lock()
+		if !forceRefresh {
+			if cached, ok := tc.topicMembers[channelID]; ok && time.Since(cached.fetchedAt) <= 10*time.Minute {
+				tc.topicMembersLock.Unlock()
+				maps.Copy(info.MemberMap, cached.members)
+				info.IsFull = cached.isFull
+				return nil
+			}
+			if call, ok := tc.topicMembersInFlight[channelID]; ok && call.maxFloodWait <= maxFloodWait {
+				tc.topicMembersLock.Unlock()
+				select {
+				case <-call.done:
+					if call.err != nil {
+						if ctx.Err() == nil && (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) {
+							continue
+						}
+						if _, isFlood := tgerr.AsFloodWait(call.err); isFlood && call.maxFloodWait < maxFloodWait {
+							continue
+						}
+						maps.Copy(info.MemberMap, call.cached.members)
+						return call.err
+					}
+					maps.Copy(info.MemberMap, call.cached.members)
+					info.IsFull = call.cached.isFull
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+		startedAt := time.Now()
+		call := &topicMembersCall{
+			done:         make(chan struct{}),
+			maxFloodWait: maxFloodWait,
+		}
+		if tc.topicMembersInFlight == nil {
+			tc.topicMembersInFlight = make(map[int64]*topicMembersCall)
+		}
+		if _, exists := tc.topicMembersInFlight[channelID]; !exists || forceRefresh {
+			tc.topicMembersInFlight[channelID] = call
+		}
+		tc.topicMembersLock.Unlock()
+
 		fetched := &bridgev2.ChatMemberList{
 			MemberMap:        bridgev2.ChatMemberMap{},
 			TotalMemberCount: info.TotalMemberCount,
 		}
-		if err := tc.fillChannelMembers(ctx, mfm, fetched); err != nil {
+		var err error
+		var cached cachedChannelMembers
+		finished := false
+		func() {
+			defer func() {
+				tc.topicMembersLock.Lock()
+				if tc.topicMembersInFlight[channelID] == call {
+					delete(tc.topicMembersInFlight, channelID)
+				}
+				if finished && err == nil {
+					if tc.topicMembers == nil {
+						tc.topicMembers = make(map[int64]cachedChannelMembers)
+					}
+					for k, v := range tc.topicMembers {
+						if time.Since(v.fetchedAt) > 10*time.Minute {
+							delete(tc.topicMembers, k)
+						}
+					}
+					if existing, ok := tc.topicMembers[channelID]; !ok || !startedAt.Before(existing.fetchedAt) {
+						tc.topicMembers[channelID] = cached
+					}
+				}
+				if !finished {
+					call.err = errors.New("channel member fetch panicked")
+				} else {
+					call.cached = cached
+					call.err = err
+				}
+				close(call.done)
+				tc.topicMembersLock.Unlock()
+			}()
+			err = tc.fillChannelMembers(ctx, mfm, fetched, maxFloodWait)
+			cached = cachedChannelMembers{members: fetched.MemberMap, isFull: fetched.IsFull, fetchedAt: startedAt}
+			finished = true
+		}()
+
+		maps.Copy(info.MemberMap, cached.members)
+		if err != nil {
 			return err
 		}
-		cached = cachedChannelMembers{members: fetched.MemberMap, isFull: fetched.IsFull, fetchedAt: time.Now()}
-		if tc.topicMembers == nil {
-			tc.topicMembers = make(map[int64]cachedChannelMembers)
-		}
-		tc.topicMembers[channelID] = cached
+		info.IsFull = cached.isFull
+		return nil
 	}
-	maps.Copy(info.MemberMap, cached.members)
-	info.IsFull = cached.isFull
-	return nil
 }
 
 type userLocalDialog interface {
@@ -685,7 +855,7 @@ func (tc *TelegramClient) filterChannelParticipants(participants []tg.ChannelPar
 func (tc *TelegramClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (info *bridgev2.ChatInfo, err error) {
 	retry := true
 	for attempts := 0; retry && attempts < 5; attempts++ {
-		info, err = tc.getChatInfo(ctx, portal)
+		info, err = tc.getChatInfo(ctx, portal, interactiveParticipantsMaxFloodWait)
 		retry, err = tgerr.FloodWait(ctx, err)
 	}
 	if err != nil {
@@ -694,7 +864,7 @@ func (tc *TelegramClient) GetChatInfo(ctx context.Context, portal *bridgev2.Port
 	return info, nil
 }
 
-func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Portal, maxFloodWait time.Duration) (*bridgev2.ChatInfo, error) {
 	peerType, id, topicID, err := ids.ParsePortalID(portal.ID)
 	if err != nil {
 		return nil, err
@@ -753,7 +923,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 			info.UserLocal = &bridgev2.UserLocalPortalInfo{
 				MutedUntil: tc.getMutedUntil(ctx, &tg.InputNotifyChats{}, topic.NotifySettings, tc.getForumMutedUntil(ctx, id)),
 			}
-			err = tc.fillTopicMembers(ctx, id, mfm, info.Members)
+			err = tc.fillTopicMembers(ctx, id, mfm, info.Members, maxFloodWait, false)
 			if err != nil {
 				zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
 			}
@@ -769,7 +939,11 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 		if err != nil {
 			return nil, err
 		}
-		err = tc.fillChannelMembers(ctx, mfm, info.Members)
+		if mfm.IsForum {
+			err = tc.fillTopicMembers(ctx, id, mfm, info.Members, maxFloodWait, true)
+		} else {
+			err = tc.fillChannelMembers(ctx, mfm, info.Members, maxFloodWait)
+		}
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
 		}
@@ -858,7 +1032,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		if pl.GetUserLevel(sendErr.Intent.GetMXID()) >= requiredLevel {
 			return false
 		}
-		info, err := tc.getChatInfo(ctx, sendErr.Portal)
+		info, err := tc.getChatInfo(ctx, sendErr.Portal, 0)
 		if err != nil {
 			log.Err(err).Msg("Failed to get chat info to check forbidden sender")
 			return false
@@ -883,7 +1057,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 	}
 	inputChannel := &tg.InputChannel{ChannelID: channelID, AccessHash: accessHash}
 	members := bridgev2.ChatMemberMap{}
-	err = tc.fillChannelAdmins(ctx, inputChannel, members)
+	err = tc.fillChannelAdmins(ctx, inputChannel, members, 0)
 	if err != nil {
 		log.Err(err).Msg("Failed to get admins to check forbidden sender")
 		members = bridgev2.ChatMemberMap{}
@@ -936,7 +1110,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 			tc.logForbiddenSenderRestrictions(ctx, &log, sendErr.Portal, inputChannel, participant, "participant level too low")
 			return false
 		}
-		info, err := tc.getChatInfo(ctx, sendErr.Portal)
+		info, err := tc.getChatInfo(ctx, sendErr.Portal, 0)
 		if err != nil {
 			log.Err(err).Msg("Failed to get chat info to check forbidden sender")
 			return false

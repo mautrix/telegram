@@ -133,8 +133,14 @@ type TelegramClient struct {
 
 	fetchMessagesSema *semaphore.Weighted
 
-	topicMembersLock sync.Mutex
-	topicMembers     map[int64]cachedChannelMembers
+	channelParticipantsSema           *semaphore.Weighted
+	channelParticipantsFloodWaitLock  sync.Mutex
+	channelParticipantsFloodWaitUntil time.Time
+	channelParticipantsFloodWaitErr   error
+
+	topicMembersLock     sync.Mutex
+	topicMembers         map[int64]cachedChannelMembers
+	topicMembersInFlight map[int64]*topicMembersCall
 
 	notifyDefaultsLock    sync.Mutex
 	notifyDefaults        map[uint32]*tg.PeerNotifySettings
@@ -211,8 +217,9 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		userLogin:      login,
 		metadata:       login.Metadata.(*UserLoginMetadata),
 
-		takeoutAccepted:   exsync.NewEvent(),
-		fetchMessagesSema: semaphore.NewWeighted(1),
+		takeoutAccepted:         exsync.NewEvent(),
+		fetchMessagesSema:       semaphore.NewWeighted(1),
+		channelParticipantsSema: semaphore.NewWeighted(1),
 
 		prevReactionPoll:   map[networkid.PortalKey]time.Time{},
 		stickerPacksByName: map[string]*stickerPackCache{},
@@ -440,7 +447,7 @@ func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
 	peer, _, err := tc.inputPeerForPortalID(ctx, generalKey.ID)
 	if err != nil {
 		log.Err(err).Msg("Failed to get input peer to sync forum topics")
-	} else if err = tc.syncForumTopics(ctx, peer.(*tg.InputPeerChannel), oldestLastMessageID, tgerr.FloodWaitWithMaxDuration(5*time.Second)); tgerr.Is(err, "CHANNEL_FORUM_MISSING") {
+	} else if err = tc.syncForumTopics(ctx, peer.(*tg.InputPeerChannel), oldestLastMessageID, interactiveParticipantsMaxFloodWait); tgerr.Is(err, "CHANNEL_FORUM_MISSING") {
 		log.Debug().Msg("Channel is no longer a forum, not syncing topics")
 	} else if err != nil {
 		log.Err(err).Msg("Failed to sync forum topics")
